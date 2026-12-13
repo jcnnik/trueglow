@@ -1,0 +1,5 @@
+/target
+*.exe
+*.log
+/trueglow.json
+/fixrgb.json

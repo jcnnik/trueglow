@@ -1,4 +1,4 @@
-use crate::sdk::{Device, TYPE_DRAM, TYPE_GPU, TYPE_MOTHERBOARD};
+use crate::sdk::{Device, Mode, Want, MODE_COLORS_MODE_SPECIFIC, MODE_FLAG_HAS_SPEED, TYPE_DRAM, TYPE_GPU, TYPE_MOTHERBOARD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -39,6 +39,42 @@ impl WhiteCal {
     }
 }
 
+/// Hardware effect of one device type. The controller runs it itself, so nothing stays in the background.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Effect {
+    /// OpenRGB mode name such as "Rainbow"; empty means a static color.
+    pub mode: String,
+    /// 0 slowest to 100 fastest, mapped onto the mode's own speed range.
+    pub speed: u8,
+    /// Runs the effect in its second direction (right, down or vertical) where it has one.
+    pub reverse: bool,
+}
+
+impl Default for Effect {
+    fn default() -> Self {
+        Effect { mode: String::new(), speed: 50, reverse: false }
+    }
+}
+
+/// Effects that look alike but are named differently per controller. A device without the chosen
+/// effect runs the first one of its group that it has, so "Rainbow" still cycles colors on a card
+/// that only offers Spectrum Cycle.
+const SIMILAR: &[&[&str]] = &[
+    &["Rainbow", "Rainbow Wave", "Spectrum Cycle", "Color Cycle"],
+    &["Flashing", "Strobe", "Flash"],
+    &["Random Flicker", "Random"],
+];
+
+/// Index of the effect `name` among `modes`, or of a similar one (see `SIMILAR`).
+pub fn find_effect(modes: &[Mode], name: &str) -> Option<usize> {
+    let find = |n: &str| modes.iter().position(|m| m.name == n && m.is_effect());
+    if name.is_empty() {
+        return None;
+    }
+    find(name).or_else(|| SIMILAR.iter().find(|g| g.contains(&name))?.iter().find_map(|n| find(n)))
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -51,6 +87,9 @@ pub struct Config {
     pub ram_white: WhiteCal,
     pub board_white: WhiteCal,
     pub gpu_white: WhiteCal,
+    pub ram_effect: Effect,
+    pub board_effect: Effect,
+    pub gpu_effect: Effect,
     /// Board zones by OpenRGB zone name; zones not listed are left as they are.
     pub board_zones: BTreeMap<String, ZoneCfg>,
     /// How long the autostart run keeps watching and re-applies if something overwrites the colors.
@@ -69,6 +108,9 @@ impl Default for Config {
             ram_white: WhiteCal::default(),
             board_white: WhiteCal::default(),
             gpu_white: WhiteCal::default(),
+            ram_effect: Effect::default(),
+            board_effect: Effect::default(),
+            gpu_effect: Effect::default(),
             board_zones: BTreeMap::from([("PCH".into(), ZoneCfg { apply: true, swap_rg: false })]),
             guard_secs: 90,
         }
@@ -92,15 +134,42 @@ impl Config {
         std::fs::write(path(), json).map_err(|e| e.to_string())
     }
 
-    /// Colors this config wants on the device, or None if Trueglow does not control it.
-    pub fn desired(&self, dev: &Device) -> Option<Vec<[u8; 3]>> {
+    /// What this config wants on the device, or None if Trueglow does not control it.
+    /// An effect the device does not offer falls back to the static color.
+    pub fn desired(&self, dev: &Device) -> Option<Want> {
+        let (effect, color) = match dev.kind {
+            TYPE_DRAM if self.ram_enabled => (&self.ram_effect, self.ram_white.apply(self.ram_color)),
+            TYPE_GPU if self.gpu_enabled => (&self.gpu_effect, self.gpu_white.apply(self.gpu_color)),
+            TYPE_MOTHERBOARD if self.board_enabled => (&self.board_effect, self.board_white.apply(self.board_color)),
+            _ => return None,
+        };
+        if let Some(i) = find_effect(&dev.modes, &effect.mode) {
+            let mut m = dev.modes[i].clone();
+            if m.flags & MODE_FLAG_HAS_SPEED != 0 {
+                // Lerp in i64: some controllers list speed_min above speed_max.
+                let (a, b) = (m.speed_min as i64, m.speed_max as i64);
+                m.speed = (a + (b - a) * effect.speed.min(100) as i64 / 100) as u32;
+            }
+            if let Some(d) = m.directions() {
+                m.direction = d[effect.reverse as usize].0;
+            }
+            if m.mode_color() {
+                m.color_mode = MODE_COLORS_MODE_SPECIFIC;
+                let n = (m.colors.len() as u32).max(m.colors_min).clamp(1, m.colors_max);
+                m.colors = vec![color; n as usize];
+            }
+            let leds = m.per_led_color().then(|| self.static_leds(dev, color));
+            return Some(Want { mode: Some((i as u32, m)), leds });
+        }
+        Some(Want::leds(self.static_leds(dev, color)))
+    }
+
+    fn static_leds(&self, dev: &Device, color: [u8; 3]) -> Vec<[u8; 3]> {
         match dev.kind {
-            TYPE_DRAM if self.ram_enabled => Some(vec![self.ram_white.apply(self.ram_color); dev.led_count]),
-            TYPE_GPU if self.gpu_enabled => Some(vec![self.gpu_white.apply(self.gpu_color); dev.led_count]),
-            TYPE_MOTHERBOARD if self.board_enabled => {
+            TYPE_MOTHERBOARD => {
                 let mut out = dev.colors.clone();
                 out.resize(dev.led_count, [0; 3]);
-                let [r, g, b] = self.board_white.apply(self.board_color);
+                let [r, g, b] = color;
                 let mut start = 0;
                 for z in &dev.zones {
                     let end = (start + z.leds as usize).min(out.len());
@@ -109,9 +178,9 @@ impl Config {
                     }
                     start = end;
                 }
-                Some(out)
+                out
             }
-            _ => None,
+            _ => vec![color; dev.led_count],
         }
     }
 }
@@ -119,7 +188,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdk::Zone;
+    use crate::sdk::{Zone, MODE_FLAG_HAS_MODE_SPECIFIC_COLOR};
 
     #[test]
     fn white_calibration() {
@@ -145,11 +214,78 @@ mod tests {
             colors: vec![[1, 2, 3]; 3],
             active_mode: 0,
             custom_mode: Some(0),
+            modes: vec![],
         };
         let zones = BTreeMap::from([("PCH".into(), ZoneCfg { apply: true, swap_rg: true })]);
         let cfg = Config { board_color: [200, 100, 50], board_zones: zones, ..Config::default() };
-        assert_eq!(cfg.desired(&dev).unwrap(), vec![[1, 2, 3], [1, 2, 3], [100, 200, 50]]);
+        assert_eq!(cfg.desired(&dev).unwrap(), Want::leds(vec![[1, 2, 3], [1, 2, 3], [100, 200, 50]]));
         let off = Config { board_enabled: false, ..cfg };
         assert!(off.desired(&dev).is_none());
+    }
+
+    #[test]
+    fn effect_sets_speed_and_color() {
+        let breathing = Mode {
+            name: "Breathing".into(),
+            value: 2,
+            flags: MODE_FLAG_HAS_SPEED | 1 << 2 | /* up/down */ MODE_FLAG_HAS_MODE_SPECIFIC_COLOR,
+            speed_min: 4,
+            speed_max: 0, // inverted range, as some controllers report it
+            brightness_min: 0,
+            brightness_max: 0,
+            colors_min: 1,
+            colors_max: 1,
+            speed: 2,
+            brightness: 0,
+            direction: 0,
+            color_mode: 3,
+            colors: vec![],
+        };
+        let dev = Device {
+            index: 0,
+            kind: TYPE_DRAM,
+            name: "RAM".into(),
+            zones: vec![],
+            led_count: 2,
+            colors: vec![[0; 3]; 2],
+            active_mode: 0,
+            custom_mode: None,
+            modes: vec![breathing],
+        };
+        let mut cfg = Config { ram_color: [255, 0, 0], ..Config::default() };
+        cfg.ram_effect = Effect { mode: "Breathing".into(), speed: 100, reverse: true };
+        let Some(Want { mode: Some((0, m)), leds: None }) = cfg.desired(&dev) else { panic!("expected the effect") };
+        assert_eq!((m.speed, m.direction, m.color_mode, m.colors), (0, 3, MODE_COLORS_MODE_SPECIFIC, vec![[255, 0, 0]])); // 3 = down
+        cfg.ram_effect.mode = "Missing".into();
+        assert_eq!(cfg.desired(&dev), Some(Want::leds(vec![[255, 0, 0]; 2])));
+    }
+
+    #[test]
+    fn similar_effects() {
+        let mode = |name: &str| Mode {
+            name: name.into(),
+            value: 0,
+            flags: 0,
+            speed_min: 0,
+            speed_max: 0,
+            brightness_min: 0,
+            brightness_max: 0,
+            colors_min: 0,
+            colors_max: 0,
+            speed: 0,
+            brightness: 0,
+            direction: 0,
+            color_mode: 0,
+            colors: vec![],
+        };
+        let gpu = [mode("Direct"), mode("Breathing"), mode("Spectrum Cycle"), mode("Strobe")];
+        assert_eq!(find_effect(&gpu, "Breathing"), Some(1));
+        assert_eq!(find_effect(&gpu, "Rainbow"), Some(2));
+        assert_eq!(find_effect(&gpu, "Flashing"), Some(3));
+        assert_eq!(find_effect(&gpu, "Chase"), None);
+        assert_eq!(find_effect(&gpu, "Direct"), None);
+        assert_eq!(find_effect(&gpu, ""), None);
+        let ram = [mode("Spectrum Cycle"), mode("Rainbow")];
+        assert_eq!(find_effect(&ram, "Rainbow"), Some(1)); // the exact name wins over a similar one
     }
 }

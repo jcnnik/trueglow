@@ -9,6 +9,7 @@ It was built to replace the slow OpenRGB integration of Lian Li L-Connect 3: L-C
 ## What it does
 
 - Applies one color per device type: memory (DRAM), motherboard and graphics card.
+- Can run a hardware effect instead, such as Breathing or Spectrum Cycle. The effects are the ones OpenRGB lists for each device, and the controller plays them by itself, so no program has to keep running. On a motherboard, an effect covers every zone.
 - Corrects the white point per device. A warm/cool slider or a custom white point makes white look the same on every part.
 - Lets you choose which motherboard zones it controls. Zones you leave off keep their current colors.
 - Shows whether the OpenRGB service and the L-Connect services are running.
@@ -40,7 +41,7 @@ On the first start, a short walkthrough helps you calibrate white for each devic
 
 ### Autostart
 
-Open Settings and click Set up. After a UAC prompt, Trueglow registers a scheduled task that runs `trueglow.exe --apply` as SYSTEM with high priority. This mode has no window. It waits for the OpenRGB server, applies your colors and then watches for about 90 seconds, in case another program resets them during startup. After that it exits, so nothing of Trueglow keeps running in the background.
+Open Settings and turn on Autostart. After a UAC prompt, Trueglow registers a scheduled task that runs `trueglow.exe --apply` as SYSTEM with high priority. This mode has no window. It waits for the OpenRGB server, applies your colors or effects and then watches for about 90 seconds, in case another program resets them during startup. After that it exits, so nothing of Trueglow keeps running in the background.
 
 Each autostart run writes `trueglow.log` next to the exe.
 

@@ -48,6 +48,16 @@ Each autostart run writes `trueglow.log` next to the exe.
 
 If L-Connect also controls your memory, motherboard or graphics card through its own OpenRGB integration, it overrides Trueglow. Turn that integration off in L-Connect and let it handle only the fans.
 
+### Updates
+
+Trueglow looks for a newer release on GitHub each time the settings window opens. When one is out, Settings shows it with its changelog. Update and restart downloads `trueglow.exe` from the release, checks its SHA-256 checksum against the one GitHub reports and replaces the running program. The autostart task keeps working, because the file keeps its path.
+
+The autostart mode (`--apply`) never checks for updates.
+
+## Install
+
+Download `trueglow.exe` from the [latest release](https://github.com/jcnnik/trueglow/releases/latest) and put it in a folder you can write to, so the updater can replace it.
+
 ## Tests
 
 ```

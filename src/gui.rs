@@ -1,6 +1,7 @@
 use crate::config::{self, Config, WhiteCal};
 use crate::sdk::{self, TYPE_DRAM, TYPE_GPU, TYPE_MOTHERBOARD};
 use crate::sys::{self, State};
+use crate::update;
 use eframe::egui::{
     self, ecolor::Hsva, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
     Layout, Margin, Mesh, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
@@ -57,6 +58,17 @@ pub fn run() -> Result<(), String> {
 struct TaskInfo {
     installed: Option<bool>,
     busy: bool,
+    err: Option<String>,
+}
+
+#[derive(Default)]
+struct UpdateInfo {
+    checking: bool,
+    /// A check finished and found no newer version.
+    current: bool,
+    release: Option<Arc<update::Release>>,
+    /// Download progress from 0 to 1 while an update installs.
+    progress: Option<f32>,
     err: Option<String>,
 }
 
@@ -123,6 +135,7 @@ struct App {
     all_color: [u8; 3],
     msg: Option<String>,
     logo: egui::TextureHandle,
+    upd: Arc<Mutex<UpdateInfo>>,
 }
 
 impl App {
@@ -130,6 +143,9 @@ impl App {
         style(ctx);
         let task = Arc::new(Mutex::new(TaskInfo::default()));
         spawn_task_job(task.clone(), ctx.clone(), None);
+        update::remove_old_version();
+        let upd = Arc::new(Mutex::new(UpdateInfo::default()));
+        spawn_update_check(upd.clone(), ctx.clone(), false);
         // Status refresh tick. request_repaint_after() made egui 0.32 repaint continuously on Windows.
         let tick = ctx.clone();
         std::thread::spawn(move || loop {
@@ -162,6 +178,7 @@ impl App {
                 egui::ColorImage::from_rgba_unmultiplied([96, 96], &crate::logo::render(96, false)),
                 egui::TextureOptions::LINEAR,
             ),
+            upd,
             cfg,
         };
         app.connect();
@@ -306,7 +323,9 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let autostart = self.task.lock().unwrap().installed;
             let conn = if self.client.is_some() { "OpenRGB connected" } else { "OpenRGB offline" };
+            let update_ready = self.upd.lock().unwrap().release.is_some();
             let auto = match autostart {
+                _ if update_ready => "Update available",
                 Some(true) => "Autostart on",
                 Some(false) => "Autostart off",
                 None => "Checking",
@@ -609,7 +628,7 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        page_header(ui, "Settings", "Startup and connection");
+        page_header(ui, "Settings", "Startup, connection and updates");
         let (installed, busy, err) = {
             let t = self.task.lock().unwrap();
             (t.installed, t.busy, t.err.clone())
@@ -653,11 +672,49 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        self.updates_section(ui, ctx);
+        ui.add_space(12.0);
         section(ui, Some("Files"), |ui| {
             let cfg_path = config::path();
             setting_row(ui, "Settings", &cfg_path.display().to_string(), |_| {});
             divider(ui);
             setting_row(ui, "Autostart log", &cfg_path.with_file_name("trueglow.log").display().to_string(), |_| {});
+        });
+    }
+
+    fn updates_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let (checking, current, release, progress, err) = {
+            let u = self.upd.lock().unwrap();
+            (u.checking, u.current, u.release.clone(), u.progress, u.err.clone())
+        };
+        section(ui, Some("Updates"), |ui| {
+            let desc = match (&release, checking, current) {
+                (Some(r), _, _) => format!("Version {} is available on GitHub.", r.version),
+                (None, true, _) => "Checking GitHub for a newer version".to_owned(),
+                (None, false, true) => "You have the latest version.".to_owned(),
+                _ => "Updates come from the GitHub releases.".to_owned(),
+            };
+            setting_row(ui, &format!("Trueglow {}", update::CURRENT_VERSION), &desc, |ui| {
+                if let Some(p) = progress {
+                    pill(ui, &format!("Downloading {:.0} %", p * 100.0), Tone::Warn);
+                } else if let Some(r) = &release {
+                    if primary_button(ui, "Update and restart", 0.0).clicked() {
+                        if self.cfg != self.saved {
+                            self.save();
+                        }
+                        spawn_update_install(self.upd.clone(), ctx.clone(), r.clone());
+                    }
+                } else if ui.add_enabled_ui(!checking, |ui| secondary_button(ui, "Check for updates")).inner.clicked() {
+                    spawn_update_check(self.upd.clone(), ctx.clone(), true);
+                }
+            });
+            if let Some(r) = release.as_ref().filter(|r| !r.notes.trim().is_empty()) {
+                divider(ui);
+                sub(ui, r.notes.trim());
+            }
+            if let Some(e) = err {
+                ui.label(RichText::new(e).color(RED).size(12.5));
+            }
         });
     }
 
@@ -748,6 +805,55 @@ fn spawn_task_job(task: Arc<Mutex<TaskInfo>>, ctx: egui::Context, install: Optio
         };
         let installed = sys::task_installed();
         *task.lock().unwrap() = TaskInfo { installed: Some(installed), busy: false, err };
+        ctx.request_repaint();
+    });
+}
+
+/// Asks GitHub for a newer release off the UI thread. Errors only show when the user asked.
+fn spawn_update_check(upd: Arc<Mutex<UpdateInfo>>, ctx: egui::Context, manual: bool) {
+    upd.lock().unwrap().checking = true;
+    std::thread::spawn(move || {
+        let result = update::check();
+        let mut u = upd.lock().unwrap();
+        u.checking = false;
+        match result {
+            Ok(r) => {
+                u.current = r.is_none();
+                u.release = r.map(Arc::new);
+                u.err = None;
+            }
+            Err(e) if manual => u.err = Some(format!("Update check failed: {e}")),
+            Err(_) => {} // offline at start: stay quiet, the next start tries again
+        }
+        drop(u);
+        ctx.request_repaint();
+    });
+}
+
+/// Downloads and installs the release, then starts the new version and exits.
+fn spawn_update_install(upd: Arc<Mutex<UpdateInfo>>, ctx: egui::Context, release: Arc<update::Release>) {
+    {
+        let mut u = upd.lock().unwrap();
+        u.progress = Some(0.0);
+        u.err = None;
+    }
+    std::thread::spawn(move || {
+        let (u2, c2) = (upd.clone(), ctx.clone());
+        let result = update::install(&release, |p| {
+            u2.lock().unwrap().progress = Some(p);
+            c2.request_repaint();
+        });
+        let err = match result {
+            Ok(exe) => match std::process::Command::new(&exe).spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(e) => format!("Update installed, but the restart failed ({e}). Start Trueglow again."),
+            },
+            Err(e) => format!("Update failed: {e}"),
+        };
+        let mut u = upd.lock().unwrap();
+        u.progress = None;
+        u.err = Some(err);
+        drop(u);
         ctx.request_repaint();
     });
 }

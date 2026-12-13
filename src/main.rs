@@ -5,6 +5,7 @@ mod gui;
 mod logo;
 mod sdk;
 mod sys;
+mod update;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

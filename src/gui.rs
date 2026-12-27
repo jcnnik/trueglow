@@ -6,8 +6,12 @@ use eframe::egui::{
     self, ecolor::Hsva, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
     Layout, Margin, Mesh, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod rig;
+use rig::{rig, Light, Motion};
 
 // Palette sampled from the OpenMouse Desktop reference: neutral near-black, one muted green accent.
 const BG: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0F);
@@ -145,6 +149,10 @@ struct App {
     msg: Option<String>,
     logo: egui::TextureHandle,
     upd: Arc<Mutex<UpdateInfo>>,
+    /// The case view is on screen and shows a moving effect, so the tick thread repaints at 30 fps.
+    animate: Arc<AtomicBool>,
+    /// Device under the pointer on the overview; the case view highlights it.
+    peek: Option<i32>,
 }
 
 impl App {
@@ -154,12 +162,20 @@ impl App {
         spawn_task_job(task.clone(), ctx.clone(), None);
         update::remove_old_version();
         let upd = Arc::new(Mutex::new(UpdateInfo::default()));
-        spawn_update_check(upd.clone(), ctx.clone(), false);
-        // Status refresh tick. request_repaint_after() made egui 0.32 repaint continuously on Windows.
-        let tick = ctx.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            tick.request_repaint();
+        if !cfg!(test) {
+            spawn_update_check(upd.clone(), ctx.clone(), false);
+        }
+        // Repaint tick: every 2 s for the status, at 30 fps while an effect preview runs.
+        // request_repaint_after() made egui 0.32 repaint continuously on Windows.
+        let animate = Arc::new(AtomicBool::new(false));
+        let (tick, fast) = (ctx.clone(), animate.clone());
+        std::thread::spawn(move || {
+            for n in 1u64.. {
+                std::thread::sleep(Duration::from_millis(33));
+                if fast.load(Ordering::Relaxed) || n % 60 == 0 {
+                    tick.request_repaint();
+                }
+            }
         });
         let first_run = !config::path().exists() && !config::path().with_file_name("fixrgb.json").exists();
         let cfg = Config::load();
@@ -188,6 +204,8 @@ impl App {
                 egui::TextureOptions::LINEAR,
             ),
             upd,
+            animate,
+            peek: None,
             cfg,
         };
         app.connect();
@@ -205,6 +223,7 @@ impl App {
                 self.client = Some(c);
                 self.devices = d;
                 self.conn_err.clear();
+                self.msg = None;
             }
             Err(e) => {
                 self.client = None;
@@ -230,17 +249,14 @@ impl App {
     fn send(&mut self) {
         let eff = self.effective();
         self.last_send = Instant::now();
-        let Some(c) = self.client.as_mut() else {
-            self.sent = Some(eff);
-            return;
-        };
+        let Some(c) = self.client.as_mut() else { return };
         for d in &mut self.devices {
             let Some(want) = eff.desired(d) else { continue };
             if d.differs(&want) {
                 if let Err(e) = c.apply(d, &want) {
                     self.msg = Some(format!("Send failed: {e}"));
                     self.client = None;
-                    break;
+                    return; // `sent` stays old, so the change goes out after the reconnect
                 }
             }
         }
@@ -249,7 +265,10 @@ impl App {
 
     fn save(&mut self) {
         match self.cfg.save() {
-            Ok(()) => self.saved = self.cfg.clone(),
+            Ok(()) => {
+                self.saved = self.cfg.clone();
+                self.msg = None;
+            }
             Err(e) => self.msg = Some(format!("Save failed: {e}")),
         }
     }
@@ -358,6 +377,9 @@ impl App {
 
     fn overview(&mut self, ui: &mut Ui) {
         page_header(ui, "Overview", "");
+        if self.cfg.ram_color == self.cfg.board_color && self.cfg.ram_color == self.cfg.gpu_color {
+            self.all_color = self.cfg.ram_color;
+        }
 
         if self.task.lock().unwrap().installed == Some(false) {
             notice(ui, "Autostart is off", "Your colors are not applied after a restart or after sleep.", |ui| {
@@ -369,10 +391,14 @@ impl App {
         }
 
         let mut open = None;
+        let mut peek = None;
         let lit = self.lit();
         panel(ui, Margin::same(12), LINE, |ui| {
             ui.horizontal_top(|ui| {
-                open = rig(ui, Vec2::new(218.0, 198.0), lit, None);
+                if let Some((kind, clicked)) = rig(ui, Vec2::new(297.0, 270.0), lit, self.peek) {
+                    peek = Some(kind);
+                    open = clicked.then_some(kind);
+                }
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.add_space(6.0);
@@ -408,7 +434,7 @@ impl App {
                     }
                     ui.add_space(6.0);
                     let before = self.all_color;
-                    presets(ui, &mut self.all_color);
+                    let picked = presets(ui, &mut self.all_color);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().interact_size = Vec2::new(40.0, 28.0);
@@ -416,7 +442,8 @@ impl App {
                             .on_hover_text("Open color picker");
                         hex_field(ui, &mut self.all_color, &mut self.hex);
                     });
-                    if self.all_color != before {
+                    // A click on the preset already shown still counts: the devices may have other colors by now.
+                    if picked || self.all_color != before {
                         self.cfg.ram_color = self.all_color;
                         self.cfg.board_color = self.all_color;
                         self.cfg.gpu_color = self.all_color;
@@ -438,21 +465,36 @@ impl App {
                 let shown = match (self.active_effect(kind), look) {
                     (Some(m), _) => m.name,
                     (None, Look::Color(c)) => hex([c.r(), c.g(), c.b()]),
-                    _ => String::new(),
+                    _ => "No zone selected".to_owned(),
                 };
                 let right = if matches!(tone, Tone::Good) { (shown, Tone::Neutral) } else { (label.into(), tone) };
-                if device_row(ui, name, &model, look, &right.0, right.1).clicked() {
+                let row = device_row(ui, name, &model, look, &right.0, right.1);
+                if row.hovered() {
+                    peek = Some(kind);
+                }
+                if row.clicked() {
                     open = Some(kind);
                 }
             }
         });
+        self.peek = peek;
         if let Some(kind) = open {
             self.go(Page::Device(kind));
         }
     }
 
-    fn lit(&self) -> [(i32, Look); 3] {
-        KINDS.map(|(k, _)| (k, self.look(k)))
+    fn lit(&self) -> [(i32, Light); 3] {
+        KINDS.map(|(k, _)| {
+            let active = self.active_effect(k);
+            let effect = effect_mut(&mut self.cfg.clone(), k).clone();
+            let light = Light {
+                look: self.look(k),
+                motion: active.as_ref().map_or(Motion::Still, Motion::of),
+                speed: if active.as_ref().is_some_and(|m| m.flags & sdk::MODE_FLAG_HAS_SPEED != 0) { effect.speed } else { 50 },
+                reverse: effect.reverse && active.is_some_and(|m| m.directions().is_some()),
+            };
+            (k, light)
+        })
     }
 
     /// The chosen color, not the white-balanced output: the correction makes the LED look like the chosen color.
@@ -462,6 +504,8 @@ impl App {
         match self.active_effect(kind) {
             _ if !*enabled => Look::Off,
             Some(m) if !m.takes_color() => Look::Spectrum,
+            // Without an effect only the selected zones change, so with none selected nothing does.
+            None if kind == TYPE_MOTHERBOARD && !self.cfg.board_zones.values().any(|z| z.apply) => Look::Off,
             _ => Look::Color(rgb(*color)),
         }
     }
@@ -502,7 +546,7 @@ impl App {
         let mut open = None;
         panel(ui, Margin::same(12), LINE, |ui| {
             ui.horizontal_top(|ui| {
-                open = rig(ui, Vec2::new(152.0, 138.0), lit, Some(kind));
+                open = rig(ui, Vec2::new(198.0, 180.0), lit, Some(kind));
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.add_space(6.0);
@@ -514,7 +558,7 @@ impl App {
                 });
             });
         });
-        if let Some(k) = open.filter(|k| *k != kind) {
+        if let Some((k, _)) = open.filter(|&(k, clicked)| clicked && k != kind) {
             self.go(Page::Device(k));
             return;
         }
@@ -629,7 +673,7 @@ impl App {
                     divider(ui);
                 }
                 let mut zc = self.cfg.board_zones.get(zone).cloned().unwrap_or_default();
-                let desc = if *leds > 0 { format!("{leds} LEDs") } else { "Not detected".into() };
+                let desc = if *leds > 0 { format!("{leds} LED{}", if *leds == 1 { "" } else { "s" }) } else { "Not detected".into() };
                 setting_row(ui, zone, &desc, |ui| {
                     toggle(ui, &mut zc.apply);
                 });
@@ -872,6 +916,23 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+
+    /// Closing the window keeps the last change and ends an open calibration like Cancel does.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.go(Page::Overview);
+        if self.sent.is_some() && self.sent.as_ref() != Some(&self.cfg) {
+            self.send();
+        }
+        if self.cfg != self.saved {
+            self.save();
+        }
+    }
+}
+
+impl App {
+    fn frame(&mut self, ctx: &egui::Context) {
         if self.status_at.elapsed() > Duration::from_secs(2) {
             self.status = Status::read();
             self.status_at = Instant::now();
@@ -880,6 +941,8 @@ impl eframe::App for App {
             self.connect();
         }
         self.fit_zoom(ctx);
+        let case_view = matches!(self.page, Page::Overview | Page::Device(_)) && !ctx.input(|i| i.viewport().minimized == Some(true));
+        self.animate.store(case_view && self.lit().iter().any(|(_, l)| l.moves()), Ordering::Relaxed);
 
         egui::SidePanel::left("nav")
             .resizable(false)
@@ -909,7 +972,8 @@ impl eframe::App for App {
 
         // Live preview: push changes at most every 40 ms while dragging a color.
         let eff = self.effective();
-        if self.sent.as_ref() != Some(&eff) {
+        // Changes made while OpenRGB is offline wait for the reconnect; the very first frame only shows the state.
+        if self.sent.as_ref() != Some(&eff) && (self.client.is_some() || self.sent.is_none()) {
             if self.last_send.elapsed() >= Duration::from_millis(40) {
                 if self.sent.is_some() {
                     self.send();
@@ -1274,100 +1338,6 @@ fn device_row(ui: &mut Ui, name: &str, model: &str, swatch: Look, right: &str, t
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Stylized look into the case: motherboard with rear I/O and CPU socket, two memory sticks,
-/// the graphics card and the audio area, each LED lit in its chosen color.
-/// `focus` dims every other device. Returns the device type that was clicked.
-fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Look); 3], focus: Option<i32>) -> Option<i32> {
-    let (area, resp) = ui.allocate_exact_size(size, Sense::click());
-    let p = ui.painter().clone();
-    p.rect_filled(area, CornerRadius::same(6), Color32::from_rgb(0x0F, 0x0F, 0x11));
-
-    // Layout in millimeters: ATX board (244 x 305) plus the card overhanging it (340 x 305 in all).
-    let s = ((area.width() - 28.0) / 340.0).min((area.height() - 28.0) / 305.0);
-    let origin = area.center() - Vec2::new(170.0, 152.5) * s;
-    let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(origin + Vec2::new(x, y) * s, Vec2::new(w, h) * s);
-    let look = |kind: i32| lit.iter().find(|(k, _)| *k == kind).map_or(Look::Off, |(_, l)| *l);
-    let dim = |kind: i32| focus.is_some_and(|f| f != kind);
-    let part = |rect: Rect, fill: Color32, kind: i32| {
-        let a = if dim(kind) { 0.45 } else { 1.0 };
-        p.rect_filled(rect, CornerRadius::same(2), fill.gamma_multiply(a));
-        p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, LINE2.gamma_multiply(a)), StrokeKind::Inside);
-    };
-    // An effect with its own colors shows as a hue sweep along the strip, in short lit pieces.
-    let pieces = |rect: Rect, kind: i32| -> Vec<(Rect, Color32)> {
-        match look(kind) {
-            Look::Off => vec![(rect, Color32::from_rgb(0x2A, 0x2A, 0x2E))],
-            Look::Color(c) => vec![(rect, c)],
-            Look::Spectrum => {
-                let n = 12;
-                let vertical = rect.height() > rect.width();
-                (0..n)
-                    .map(|i| {
-                        let (a, b) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
-                        let piece = if vertical {
-                            Rect::from_x_y_ranges(rect.x_range(), rect.top() + rect.height() * a..=rect.top() + rect.height() * b)
-                        } else {
-                            Rect::from_x_y_ranges(rect.left() + rect.width() * a..=rect.left() + rect.width() * b, rect.y_range())
-                        };
-                        (piece, Color32::from(Hsva::new(a, 0.85, 1.0, 1.0)))
-                    })
-                    .collect()
-            }
-        }
-    };
-    let led = |rect: Rect, kind: i32| {
-        let lit = look(kind) != Look::Off && !dim(kind);
-        for (piece, c) in pieces(rect, kind) {
-            if lit {
-                for (grow, alpha) in [(30.0, 0.025), (19.0, 0.045), (10.0, 0.08), (5.0, 0.15)] {
-                    p.rect_filled(piece.expand(grow * s), CornerRadius::same((grow * s + 2.0) as u8), c.gamma_multiply(alpha));
-                }
-            }
-            let c = if dim(kind) && look(kind) != Look::Off { c.gamma_multiply(0.3) } else { c };
-            p.rect_filled(piece, CornerRadius::same(1), c);
-        }
-    };
-    let (body, raised) = (Color32::from_rgb(0x1E, 0x1E, 0x21), Color32::from_rgb(0x26, 0x26, 0x29));
-
-    let board = r(8.0, 0.0, 244.0, 305.0);
-    part(board, Color32::from_rgb(0x15, 0x15, 0x17), TYPE_MOTHERBOARD);
-    part(r(8.0, 0.0, 44.0, 112.0), body, TYPE_MOTHERBOARD); // rear I/O cover
-    part(r(64.0, 10.0, 84.0, 16.0), body, TYPE_MOTHERBOARD); // VRM heatsinks
-    part(r(56.0, 34.0, 14.0, 78.0), body, TYPE_MOTHERBOARD);
-    part(r(80.0, 38.0, 72.0, 72.0), body, TYPE_MOTHERBOARD); // CPU socket
-    part(r(96.0, 54.0, 40.0, 40.0), raised, TYPE_MOTHERBOARD);
-    part(r(178.0, 232.0, 56.0, 52.0), body, TYPE_MOTHERBOARD); // chipset heatsink
-    part(r(14.0, 238.0, 44.0, 58.0), body, TYPE_MOTHERBOARD); // audio cover, lit by the "PCH" zone
-    led(r(64.0, 238.0, 5.0, 58.0), TYPE_MOTHERBOARD);
-
-    let sticks = [r(172.0, 14.0, 10.0, 133.0), r(190.0, 14.0, 10.0, 133.0)];
-    for stick in sticks {
-        part(stick, body, TYPE_DRAM);
-        led(Rect::from_min_max(stick.min + Vec2::new(2.5, 4.0) * s, stick.max - Vec2::new(2.5, 4.0) * s), TYPE_DRAM);
-    }
-    let ram = sticks[0].union(sticks[1]);
-
-    let gpu = r(8.0, 150.0, 326.0, 62.0);
-    part(r(0.0, 146.0, 8.0, 70.0), raised, TYPE_GPU); // slot bracket
-    part(gpu, body, TYPE_GPU);
-    led(r(24.0, 157.0, 200.0, 5.0), TYPE_GPU);
-
-    // Hover outlines the device under the pointer; a click opens it.
-    let hovered = resp.hover_pos().and_then(|pos| {
-        [(TYPE_DRAM, ram), (TYPE_GPU, gpu), (TYPE_MOTHERBOARD, board)]
-            .into_iter()
-            .find(|(_, rect)| rect.expand(3.0).contains(pos))
-    });
-    if let Some((kind, rect)) = hovered {
-        p.rect_stroke(rect.expand(3.0), CornerRadius::same(4), Stroke::new(1.0_f32, DIM), StrokeKind::Outside);
-        let name = KINDS.iter().find(|(k, _)| *k == kind).map_or("", |(_, n)| *n);
-        let clicked = resp.clicked();
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
-        return clicked.then_some(kind);
-    }
-    None
-}
-
 /// "Static color" plus the given hardware effects. `mixed` shows "Mixed" until something is picked.
 fn effect_combo(ui: &mut Ui, id: impl std::hash::Hash, mode: &mut String, effects: &[String], mixed: bool) {
     let label = match mode.as_str() {
@@ -1475,7 +1445,9 @@ fn rgb_fields(ui: &mut Ui, color: &mut [u8; 3]) {
     });
 }
 
-fn presets(ui: &mut Ui, color: &mut [u8; 3]) {
+/// Returns true when a preset was clicked, even the current one.
+fn presets(ui: &mut Ui, color: &mut [u8; 3]) -> bool {
+    let mut picked = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
         for p in PRESETS {
@@ -1488,9 +1460,11 @@ fn presets(ui: &mut Ui, color: &mut [u8; 3]) {
             }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 *color = p;
+                picked = true;
             }
         }
     });
+    picked
 }
 
 /// Warm/cool slider (1..=100, 50 neutral). The track is the white each position gives.
@@ -1516,14 +1490,7 @@ fn tint_slider(ui: &mut Ui, cal: &mut WhiteCal) {
     }
 
     let p = ui.painter().clone();
-    let n = 64;
-    for i in 0..n {
-        let c = WhiteCal::tint_white(1 + (i * 99 / (n - 1)) as u8);
-        let x0 = track.left() + track.width() * i as f32 / n as f32;
-        let x1 = track.left() + track.width() * (i + 1) as f32 / n as f32 + 0.5;
-        let seg = Rect::from_min_max(Pos2::new(x0, track.top()), Pos2::new(x1, track.bottom()));
-        p.rect_filled(seg, CornerRadius::ZERO, rgb(c));
-    }
+    gradient(&p, track, |x| rgb(WhiteCal::tint_white(1 + (x * 99.0).round() as u8)));
     let x_of = |t: u8| track.left() + track.width() * (t - 1) as f32 / 99.0;
     let mid = Rect::from_center_size(Pos2::new(x_of(50), track.center().y), Vec2::new(1.0, 14.0));
     p.rect_filled(mid, CornerRadius::ZERO, DIM);
@@ -1543,6 +1510,23 @@ fn tint_slider(ui: &mut Ui, cal: &mut WhiteCal) {
     p.text(labels.center(), Align2::CENTER_CENTER, value, font.clone(), TEXT);
     p.text(Pos2::new(track.right(), labels.center().y), Align2::RIGHT_CENTER, "Cool", font, DIM);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// Smooth horizontal gradient; `color` gets the position from 0 to 1.
+fn gradient(p: &egui::Painter, rect: Rect, color: impl Fn(f32) -> Color32) {
+    let n = 48;
+    let mut mesh = Mesh::default();
+    for i in 0..=n {
+        let x = i as f32 / n as f32;
+        mesh.colored_vertex(Pos2::new(rect.left() + rect.width() * x, rect.top()), color(x));
+        mesh.colored_vertex(Pos2::new(rect.left() + rect.width() * x, rect.bottom()), color(x));
+        if i < n {
+            let v = 2 * i as u32;
+            mesh.add_triangle(v, v + 1, v + 2);
+            mesh.add_triangle(v + 1, v + 2, v + 3);
+        }
+    }
+    p.add(mesh);
 }
 
 /// Saturation/value square plus hue strip. `hsv` keeps the hue while the color is grey or white.
@@ -1581,13 +1565,7 @@ fn picker(ui: &mut Ui, color: &mut [u8; 3], hsv: &mut [f32; 3]) {
 
     ui.add_space(4.0);
     let (bar, resp) = ui.allocate_exact_size(Vec2::new(w, 14.0), Sense::click_and_drag());
-    let segs = 48;
-    for i in 0..segs {
-        let x0 = bar.left() + bar.width() * i as f32 / segs as f32;
-        let x1 = bar.left() + bar.width() * (i + 1) as f32 / segs as f32 + 0.5;
-        let c = Color32::from(Hsva::new(i as f32 / segs as f32, 1.0, 1.0, 1.0));
-        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1, bar.bottom())), CornerRadius::ZERO, c);
-    }
+    gradient(ui.painter(), bar, |x| Color32::from(Hsva::new(x, 1.0, 1.0, 1.0)));
     if let Some(p) = resp.interact_pointer_pos() {
         hsv[0] = ((p.x - bar.left()) / bar.width()).clamp(0.0, 0.999);
         if hsv[1] < 0.001 {
@@ -1619,18 +1597,53 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use eframe::App as _;
+
+    /// One app against the server double, through the ways a change used to get lost.
+    #[test]
+    fn changes_survive_offline_closing_and_calibration() {
+        let _ = std::fs::remove_file(config::path());
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx); // no server yet
+        app.go(Page::Overview);
+        let frame = |app: &mut App| {
+            std::thread::sleep(Duration::from_millis(45)); // past the send limit
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));
+        };
+        let memory = || sdk::Client::connect(Duration::from_secs(2)).unwrap().devices().unwrap()[0].colors[0];
+        frame(&mut app);
+        app.cfg.ram_color = [255, 0, 0];
+        frame(&mut app);
+        *sdk::mock::SERVER.lock().unwrap() = Some(sdk::mock::start("127.0.0.1:0"));
+        app.connect();
+        frame(&mut app);
+        assert_eq!(memory(), [255, 0, 0], "changed while offline");
+
+        app.go(Page::Calibration);
+        frame(&mut app);
+        assert_eq!(memory(), [255; 3], "calibration shows white");
+        app.on_exit(None);
+        assert_eq!(memory(), [255, 0, 0], "closed during the calibration");
+
+        app.cfg.ram_color = [0, 0, 255];
+        app.on_exit(None);
+        assert_eq!(memory(), [0, 0, 255], "closed right after a change");
+        assert_eq!(Config::load().ram_color, [0, 0, 255], "saved on close");
+    }
+
     #[test]
     fn hex_roundtrip() {
-        assert_eq!(super::parse_hex("#FF8000"), Some([255, 128, 0]));
-        assert_eq!(super::parse_hex("zz"), None);
-        assert_eq!(super::hex([1, 2, 255]), "#0102FF");
+        assert_eq!(parse_hex("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_hex("zz"), None);
+        assert_eq!(hex([1, 2, 255]), "#0102FF");
     }
 
     #[test]
     fn hsv_roundtrip_keeps_color() {
         for c in [[255, 255, 255], [255, 0, 0], [12, 200, 90], [0, 0, 0]] {
             let h = eframe::egui::ecolor::Hsva::from_srgb(c);
-            let back = super::hsv_rgb([h.h, h.s, h.v]);
+            let back = hsv_rgb([h.h, h.s, h.v]);
             assert!(back.iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 1), "{c:?} -> {back:?}");
         }
     }

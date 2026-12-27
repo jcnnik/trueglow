@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+const SERVER: &str = "127.0.0.1:6742";
 const PROTOCOL: u32 = 3;
 const PKT_CONTROLLER_COUNT: u32 = 0;
 const PKT_CONTROLLER_DATA: u32 = 1;
@@ -167,7 +168,23 @@ type Res<T> = Result<T, String>;
 
 impl Client {
     pub fn connect(timeout: Duration) -> Res<Self> {
-        let addr: SocketAddr = "127.0.0.1:6742".parse().unwrap();
+        Self::connect_to(Self::server()?, timeout)
+    }
+
+    /// Debug builds can be pointed at the server double (sdk/mock.rs), so testing never changes real LEDs.
+    #[cfg(not(test))]
+    fn server() -> Res<SocketAddr> {
+        let test = std::env::var("TRUEGLOW_SDK").ok().filter(|_| cfg!(debug_assertions));
+        test.as_deref().unwrap_or(SERVER).parse().map_err(|_| "TRUEGLOW_SDK is not an address".into())
+    }
+
+    /// Tests only ever reach the server double they started.
+    #[cfg(test)]
+    fn server() -> Res<SocketAddr> {
+        mock::SERVER.lock().unwrap().ok_or("offline".into())
+    }
+
+    fn connect_to(addr: SocketAddr, timeout: Duration) -> Res<Self> {
         let sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
         sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
         sock.set_nodelay(true).ok();
@@ -348,6 +365,9 @@ fn parse_device(index: u32, d: &[u8]) -> Res<Device> {
 }
 
 #[cfg(test)]
+pub mod mock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -403,7 +423,7 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_live_modes() {
-        let mut c = Client::connect(Duration::from_millis(500)).unwrap();
+        let mut c = Client::connect_to(SERVER.parse().unwrap(), Duration::from_millis(500)).unwrap();
         for d in c.devices().unwrap() {
             println!("{} (type {}, active {}) zones {:?}", d.name, d.kind, d.active_mode, d.zones);
             for (i, m) in d.modes.iter().enumerate() {

@@ -11,6 +11,7 @@ It was built to replace the slow OpenRGB integration of Lian Li L-Connect 3: L-C
 - Applies one color per device type: memory (DRAM), motherboard and graphics card.
 - Can run a hardware effect instead, such as Breathing or Spectrum Cycle. The effects are the ones OpenRGB lists for each device, and the controller plays them by itself, so no program has to keep running. On a motherboard, an effect covers every zone.
 - Corrects the white point per device. A warm/cool slider or a custom white point makes white look the same on every part.
+- Shows a view into the PC case with each part lit in its color. Effects play there as an animated preview, and the part you change or point at is highlighted.
 - Lets you choose which motherboard zones it controls. Zones you leave off keep their current colors.
 - Shows whether the OpenRGB service and the L-Connect services are running.
 - Installs an optional autostart task that runs at boot, at logon and after waking from sleep.

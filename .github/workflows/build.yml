@@ -1,0 +1,38 @@
+name: Build
+
+on:
+  push:
+    branches: [build-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -vV
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          & $mp -SignatureUpdate | Out-Host
+          & $mp -Scan -ScanType 3 -File "$pwd\target\release\trueglow.exe" -DisableRemediation | Tee-Object scan.txt
+          "exit code $LASTEXITCODE" | Tee-Object scan.txt -Append
+          (Get-FileHash target\release\trueglow.exe -Algorithm SHA256).Hash | Tee-Object scan.txt -Append
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AMServiceEnabled, AntivirusEnabled, AntivirusSignatureVersion | Out-String | Tee-Object scan.txt -Append
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trueglow
+          path: |
+            target/release/trueglow.exe
+            scan.txt

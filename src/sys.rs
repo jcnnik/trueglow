@@ -40,7 +40,7 @@ impl Task {
 }
 
 /// Why the LEDs have to stay off. Each reason is a named event that exists while its run is active.
-/// All tasks run as SYSTEM in session 0, so they share the names.
+/// All tasks run as LOCAL SERVICE in session 0, so they share the names.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dark {
     Shutdown,
@@ -150,7 +150,7 @@ pub fn processes() -> Vec<String> {
     out
 }
 
-/// A SYSTEM task is not readable by a normal user (schtasks /Query says "Access is denied"),
+/// A task of a service account is not readable by a normal user (schtasks /Query says "Access is denied"),
 /// so check its file: access denied means it exists, not found means it does not.
 pub fn task_installed(task: Task) -> bool {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
@@ -196,7 +196,9 @@ fn event_trigger(provider: &str, id: u32) -> String {
     )
 }
 
-/// Task as SYSTEM with high priority. Autostart: at boot, at every logon and after wake from sleep.
+/// Task with high priority that runs as LOCAL SERVICE with a single harmless privilege. Trueglow only talks to a local
+/// port, so SYSTEM would be needless power: anyone able to replace the exe in its writable folder would get it too.
+/// Autostart: at boot, at every logon and after wake from sleep.
 /// Lights off: on User32 event 1074, which Windows logs when a shutdown or restart begins, before it ends any program.
 fn task_xml(task: Task, exe: &str) -> String {
     let (description, triggers, instances, arg) = match task {
@@ -225,12 +227,13 @@ fn task_xml(task: Task, exe: &str) -> String {
     let limit = if task == Task::Locked { "PT0S" } else { "PT10M" }; // a PC can stay locked for days
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>{description}</Description></RegistrationInfo>
   <Triggers>
     {triggers}
   </Triggers>
-  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Principals><Principal id="Author"><UserId>S-1-5-19</UserId><RunLevel>LeastPrivilege</RunLevel>
+    <RequiredPrivileges><Privilege>SeChangeNotifyPrivilege</Privilege></RequiredPrivileges></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>{instances}</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -245,24 +248,16 @@ fn task_xml(task: Task, exe: &str) -> String {
     )
 }
 
+/// The task as a file for schtasks, which wants UTF-16 LE with BOM.
+fn task_file(task: Task, exe: &str) -> Vec<u8> {
+    std::iter::once(0xFEFFu16).chain(task_xml(task, exe).encode_utf16()).flat_map(|c| c.to_le_bytes()).collect()
+}
+
 pub fn install_task(task: Task) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let xml_path = std::env::temp_dir().join("trueglow-task.xml");
-    // schtasks wants the XML as UTF-16 LE with BOM.
-    let bytes: Vec<u8> = std::iter::once(0xFEFFu16)
-        .chain(task_xml(task, &exe.to_string_lossy()).encode_utf16())
-        .flat_map(|c| c.to_le_bytes())
-        .collect();
-    std::fs::write(&xml_path, bytes).map_err(|e| e.to_string())?;
-    // Also removes the task of the app's old name (FixRGB), in the same UAC prompt.
-    let ok = run_elevated(
-        "cmd.exe",
-        &format!(
-            "/c \"schtasks /Delete /F /TN FixRGB >nul 2>&1 & schtasks /Create /F /TN {} /XML \"{}\"\"",
-            task.name(),
-            xml_path.display()
-        ),
-    );
+    std::fs::write(&xml_path, task_file(task, &exe.to_string_lossy())).map_err(|e| e.to_string())?;
+    let ok = run_elevated("schtasks.exe", &format!("/Create /F /TN {} /XML \"{}\"", task.name(), xml_path.display()));
     let _ = std::fs::remove_file(&xml_path);
     ok.then_some(()).ok_or_else(|| "Task not created (UAC declined?)".into())
 }
@@ -282,12 +277,23 @@ mod tests {
         let auto = task_xml(Task::Autostart, r"E:\R&D\Trueglow.exe");
         assert!(auto.contains("<BootTrigger>") && auto.contains("<LogonTrigger>") && auto.contains("Power-Troubleshooter"));
         assert!(auto.contains(r#"<Command>"E:\R&amp;D\Trueglow.exe"</Command><Arguments>--apply</Arguments>"#));
+        assert!(auto.contains("S-1-5-19") && auto.contains("LeastPrivilege"), "never SYSTEM: the exe folder is writable");
         let off = task_xml(Task::LightsOff, r"E:\Trueglow.exe");
         assert!(off.contains("@Name='User32'] and EventID=1074") && off.contains("<Arguments>--off</Arguments>"));
         let locked = task_xml(Task::Locked, r"E:\Trueglow.exe");
         assert!(locked.contains("<StateChange>SessionLock<") && locked.contains("<Arguments>--locked</Arguments>"));
         assert!(locked.contains("<ExecutionTimeLimit>PT0S<"), "a PC can stay locked for days");
         assert!(!off.contains("<BootTrigger>") && !off.contains("<LogonTrigger>"));
+    }
+
+    /// Writes the tasks to `target` for trying them out with schtasks: set TASK_EXE to the exe they should start.
+    #[test]
+    #[ignore]
+    fn write_task_files() {
+        let exe = std::env::var("TASK_EXE").unwrap();
+        for task in [Task::Autostart, Task::LightsOff, Task::Locked] {
+            std::fs::write(format!("target/{}.xml", task.name()), task_file(task, &exe)).unwrap();
+        }
     }
 
     #[test]

@@ -24,9 +24,9 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 
 ## How it works
 
-- Autostart is the scheduled task `Trueglow`: runs as SYSTEM, priority 1, triggers at boot, at logon and on wake (Power-Troubleshooter event 1). It runs `Trueglow.exe --apply`, which waits for the SDK server, applies the colors and then guards them for `guard_secs` (default 90) because the OpenRGB service loads its own profile at startup. It exits when the guard time is over and nothing needed fixing for 15 s, or after 300 s at most. Each run overwrites `trueglow.log` next to the exe.
-- Lights off is the scheduled task `TrueglowOff`: runs as SYSTEM on User32 event 1074 (a shutdown or restart begins) and starts `Trueglow.exe --off`. It sends `Config::dark()`, repeats it when something overwrites it, and restores the colors after 120 s if Windows is still running. Event 1074 is logged when a delayed shutdown is requested, not when it happens. While `--off` runs it holds the named event `Global\TrueglowLightsOff`, and a running `--apply` exits when it sees it. Log: `trueglow-off.log`.
-- Lights off while locked is the task `TrueglowLocked`: runs as SYSTEM on session lock, starts `Trueglow.exe --locked`, holds the event `Global\TrueglowLocked` and polls `sys::unlocked()` until someone is back. It does not restore the colors while `--off` runs. Log: `trueglow-locked.log`.
+- Autostart is the scheduled task `Trueglow`: runs as LOCAL SERVICE, priority 1, triggers at boot, at logon and on wake (Power-Troubleshooter event 1). It runs `Trueglow.exe --apply`, which waits for the SDK server, applies the colors and then guards them for `guard_secs` (default 90) because the OpenRGB service loads its own profile at startup. It exits when the guard time is over and nothing needed fixing for 15 s, or after 300 s at most. Each run overwrites `trueglow.log` next to the exe.
+- Lights off is the scheduled task `TrueglowOff`: runs as LOCAL SERVICE on User32 event 1074 (a shutdown or restart begins) and starts `Trueglow.exe --off`. It sends `Config::dark()`, repeats it when something overwrites it, and restores the colors after 120 s if Windows is still running. Event 1074 is logged when a delayed shutdown is requested, not when it happens. While `--off` runs it holds the named event `Global\TrueglowLightsOff`, and a running `--apply` exits when it sees it. Log: `trueglow-off.log`.
+- Lights off while locked is the task `TrueglowLocked`: runs as LOCAL SERVICE on session lock, starts `Trueglow.exe --locked`, holds the event `Global\TrueglowLocked` and polls `sys::unlocked()` until someone is back. It does not restore the colors while `--off` runs. Log: `trueglow-locked.log`.
 - Nothing of Trueglow runs in the background otherwise. The OpenRGB service is the only resident process.
 - Effects are OpenRGB hardware modes, so the controller runs them and nothing stays resident. The effect color goes through the LED colors on ENE memory and ASRock boards (per-LED color modes) and through the mode colors on the Gainward card (mode-specific colors). Speed ranges are inverted on all reference devices (min above max). On ASRock, a mode covers every board zone, not only the selected ones. `cargo test -- --ignored --nocapture dump_live_modes` lists the live modes read-only.
 - Devices are matched by OpenRGB device type (0 motherboard, 1 DRAM, 2 GPU), not by name. Fans, coolers and peripherals are out of scope.
@@ -42,6 +42,8 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 - `App::sent` is only updated after a successful send, so changes made while OpenRGB is offline go out after the reconnect. `on_exit` saves the last change and ends an open calibration like Cancel.
 - Window zoom must use `frame_zoom` (ppp / native ppp) and only the window width. Multiplying content height by the zoom made the zoom oscillate and the window flicker.
 - Non-admin `schtasks /Query` returns "Access is denied". `task_installed()` checks whether `%WINDIR%\System32\Tasks\Trueglow` exists instead (PermissionDenied also counts as installed).
+- The tasks must not run as SYSTEM and must not be created through `cmd.exe`. Defender flagged that as malicious behavior on 2026-12-28 and removed the exe and all tasks, and a SYSTEM task that starts an exe from a writable folder is a real privilege escalation. They run as LOCAL SERVICE with `RequiredPrivileges` limited to `SeChangeNotifyPrivilege`.
+- Release builds use the MSVC toolchain. The same detection hit a MinGW cross build.
 - Task XML for `schtasks /Create /XML` must be UTF-16 LE with BOM.
 - L-Connect 3 sets every OpenRGB device black (`StopAll`) at shutdown and logoff, even with its OpenRGB integration disabled. The boot run fixes it.
 - The autostart task stores the absolute exe path. After moving or renaming the folder, reinstall the task.
@@ -49,7 +51,7 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 
 ## Migration from FixRGB
 
-`Config::load()` falls back to `fixrgb.json`, and the GUI does not treat that as a first run. Installing the autostart task also deletes the old `FixRGB` task in the same UAC prompt.
+`Config::load()` falls back to `fixrgb.json`, and the GUI does not treat that as a first run.
 
 ## Reference hardware
 

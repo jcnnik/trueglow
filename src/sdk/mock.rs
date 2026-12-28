@@ -198,7 +198,8 @@ pub fn start(addr: &str) -> SocketAddr {
 #[test]
 #[ignore]
 fn serve_mock() {
-    println!("listening on {}", start("127.0.0.1:16742"));
+    let addr = std::env::var("TRUEGLOW_MOCK").unwrap_or("127.0.0.1:16742".into());
+    println!("listening on {}", start(&addr));
     loop {
         std::thread::park();
     }

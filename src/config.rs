@@ -197,7 +197,7 @@ impl Default for Config {
     }
 }
 
-/// Config lives next to the exe, so the SYSTEM autostart task and the GUI read the same file.
+/// Config lives next to the exe, so the autostart task and the GUI read the same file.
 pub fn path() -> PathBuf {
     std::env::current_exe().unwrap_or_default().with_file_name("trueglow.json")
 }

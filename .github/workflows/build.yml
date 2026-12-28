@@ -52,6 +52,16 @@ jobs:
           (Get-FileHash target\release\trueglow.exe -Algorithm SHA256).Hash | Tee-Object scan.txt -Append
           Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AMServiceEnabled, AntivirusEnabled, AntivirusSignatureVersion | Out-String | Tee-Object scan.txt -Append
           exit 0
+      - name: Report
+        shell: pwsh
+        run: |
+          foreach ($f in 'scan.txt','tasks.txt') {
+            $t = (Get-Content $f -Raw) -replace '\s*\r?\n(\s*\r?\n)*',"`n"
+            for ($i = 0; $i -lt $t.Length; $i += 3500) {
+              $part = $t.Substring($i, [Math]::Min(3500, $t.Length - $i)) -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+              "::notice title=$f $i::$part"
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: trueglow

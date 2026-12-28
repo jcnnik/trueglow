@@ -1,6 +1,6 @@
 use crate::config::{self, Config, WhiteCal};
 use crate::sdk::{self, TYPE_DRAM, TYPE_GPU, TYPE_MOTHERBOARD};
-use crate::sys::{self, State};
+use crate::sys::{self, State, Task};
 use crate::update;
 use eframe::egui::{
     self, ecolor::Hsva, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod rig;
-use rig::{rig, Light, Motion};
+use rig::{rig, scene_lights, Light, Motion};
 
 // Palette sampled from the OpenMouse Desktop reference: neutral near-black, one muted green accent.
 const BG: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0F);
@@ -135,10 +135,13 @@ struct App {
     client: Option<sdk::Client>,
     devices: Vec<sdk::Device>,
     last_connect: Instant,
+    connecting: Option<std::sync::mpsc::Receiver<Dialed>>,
     conn_err: String,
     status: Status,
     status_at: Instant,
     task: Arc<Mutex<TaskInfo>>,
+    off_task: Arc<Mutex<TaskInfo>>,
+    lock_task: Arc<Mutex<TaskInfo>>,
     page: Page,
     wizard: Option<Wizard>,
     /// Edit buffers and picker state for the page on screen (only one is visible at a time).
@@ -159,7 +162,11 @@ impl App {
     fn new(ctx: &egui::Context) -> Self {
         style(ctx);
         let task = Arc::new(Mutex::new(TaskInfo::default()));
-        spawn_task_job(task.clone(), ctx.clone(), None);
+        let off_task = Arc::new(Mutex::new(TaskInfo::default()));
+        spawn_task_job(Task::Autostart, task.clone(), ctx.clone(), None);
+        let lock_task = Arc::new(Mutex::new(TaskInfo::default()));
+        spawn_task_job(Task::LightsOff, off_task.clone(), ctx.clone(), None);
+        spawn_task_job(Task::Locked, lock_task.clone(), ctx.clone(), None);
         update::remove_old_version();
         let upd = Arc::new(Mutex::new(UpdateInfo::default()));
         if !cfg!(test) {
@@ -187,10 +194,13 @@ impl App {
             client: None,
             devices: Vec::new(),
             last_connect: Instant::now(),
+            connecting: None,
             conn_err: String::new(),
             status: Status::read(),
             status_at: Instant::now(),
             task,
+            off_task,
+            lock_task,
             page: Page::Overview,
             wizard: None,
             hex: String::new(),
@@ -216,8 +226,23 @@ impl App {
     }
 
     fn connect(&mut self) {
+        self.connecting = None;
+        self.connected(dial());
+    }
+
+    /// Reconnects off the UI thread: Windows takes the full timeout to refuse a local port, which froze the window.
+    fn connect_later(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connecting = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(dial());
+            ctx.request_repaint();
+        });
+    }
+
+    fn connected(&mut self, res: Dialed) {
         self.last_connect = Instant::now();
-        let res = sdk::Client::connect(Duration::from_millis(300)).and_then(|mut c| c.devices().map(|d| (c, d)));
         match res {
             Ok((c, d)) => {
                 self.client = Some(c);
@@ -237,6 +262,7 @@ impl App {
     fn effective(&self) -> Config {
         let mut c = self.cfg.clone();
         if self.wizard.is_some() {
+            c.brightness = 100;
             for k in KINDS.map(|(k, _)| k) {
                 *dev_mut(&mut c, k).1 = [255; 3];
                 effect_mut(&mut c, k).mode.clear();
@@ -370,7 +396,7 @@ impl App {
         if on && self.cfg != self.saved {
             self.save();
         }
-        spawn_task_job(self.task.clone(), ctx.clone(), Some(on));
+        spawn_task_job(Task::Autostart, self.task.clone(), ctx.clone(), Some(on));
     }
 
     // ---------- pages ----------
@@ -381,6 +407,14 @@ impl App {
             self.all_color = self.cfg.ram_color;
         }
 
+        if self.client.is_none() {
+            notice(ui, "OpenRGB is not reachable", "Your changes are saved and sent as soon as it is back.", |ui| {
+                if secondary_button(ui, "Show status").clicked() {
+                    self.go(Page::Status);
+                }
+            });
+            ui.add_space(20.0);
+        }
         if self.task.lock().unwrap().installed == Some(false) {
             notice(ui, "Autostart is off", "Your colors are not applied after a restart or after sleep.", |ui| {
                 if primary_button(ui, "Turn on", 0.0).clicked() {
@@ -395,87 +429,40 @@ impl App {
         let lit = self.lit();
         panel(ui, Margin::same(12), LINE, |ui| {
             ui.horizontal_top(|ui| {
-                if let Some((kind, clicked)) = rig(ui, Vec2::new(297.0, 270.0), lit, self.peek) {
+                let w = (ui.available_width() - 360.0).clamp(280.0, 376.0); // leaves room for the controls in a narrow window
+                if let Some((kind, clicked)) = rig(ui, Vec2::new(w, w / 1.1), lit, self.peek, self.cfg.dual_chamber) {
                     peek = Some(kind);
                     open = clicked.then_some(kind);
                 }
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("All devices").size(15.0).family(semi()).color(TEXT));
-                    sub(ui, "One color or effect for memory, motherboard and graphics card.");
-                    ui.add_space(10.0);
-                    let modes: Vec<String> = KINDS.map(|(k, _)| effect_mut(&mut self.cfg, k).mode.clone()).into();
-                    let mixed = modes.iter().any(|m| *m != modes[0]);
-                    let mut mode = if mixed { "\u{1}".to_owned() } else { modes[0].clone() };
-                    effect_combo(ui, "all-effect", &mut mode, &self.all_effects(), mixed);
-                    if mode != "\u{1}" && (mixed || mode != modes[0]) {
-                        for (k, _) in KINDS {
-                            effect_mut(&mut self.cfg, k).mode = mode.clone();
-                        }
-                    }
-                    // Direction of the first device whose effect has one; a change applies to all devices.
-                    let dir = KINDS.iter().find_map(|(k, _)| Some((*k, self.active_effect(*k)?.directions()?)));
-                    if let Some((k0, d)) = dir {
-                        ui.add_space(6.0);
-                        let mut rev = effect_mut(&mut self.cfg, k0).reverse;
-                        egui::ComboBox::from_id_salt("all-direction")
-                            .selected_text(format!("Direction: {}", d[rev as usize].1))
-                            .width(170.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut rev, false, d[0].1);
-                                ui.selectable_value(&mut rev, true, d[1].1);
-                            });
-                        if rev != effect_mut(&mut self.cfg, k0).reverse {
-                            for (k, _) in KINDS {
-                                effect_mut(&mut self.cfg, k).reverse = rev;
-                            }
-                        }
-                    }
-                    ui.add_space(6.0);
-                    let before = self.all_color;
-                    let picked = presets(ui, &mut self.all_color);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size = Vec2::new(40.0, 28.0);
-                        egui::widgets::color_picker::color_edit_button_srgb(ui, &mut self.all_color)
-                            .on_hover_text("Open color picker");
-                        hex_field(ui, &mut self.all_color, &mut self.hex);
-                    });
-                    // A click on the preset already shown still counts: the devices may have other colors by now.
-                    if picked || self.all_color != before {
-                        self.cfg.ram_color = self.all_color;
-                        self.cfg.board_color = self.all_color;
-                        self.cfg.gpu_color = self.all_color;
-                    }
-                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| self.all_devices(ui));
             });
         });
-        ui.add_space(20.0);
+        ui.add_space(18.0);
+        self.scenes_section(ui);
+        ui.add_space(18.0);
 
         section_title(ui, "Devices");
-        list(ui, |ui| {
-            for (i, (kind, name)) in KINDS.into_iter().enumerate() {
-                if i > 0 {
-                    divider(ui);
+        panel(ui, Margin::same(4), LINE, |ui| {
+            ui.columns(KINDS.len(), |cols| {
+                for (ui, (kind, name)) in cols.iter_mut().zip(KINDS) {
+                    let (label, tone) = self.device_tone(kind);
+                    let look = self.look(kind);
+                    let shown = match (self.active_effect(kind), look) {
+                        (Some(m), _) => m.name,
+                        (None, Look::Color(c)) => hex([c.r(), c.g(), c.b()]),
+                        _ => "No zone selected".to_owned(),
+                    };
+                    let right = if matches!(tone, Tone::Good) { (shown, Tone::Neutral) } else { (label.into(), tone) };
+                    let tile = device_tile(ui, name, look, &right.0, right.1).on_hover_text(self.model(kind));
+                    if tile.hovered() {
+                        peek = Some(kind);
+                    }
+                    if tile.clicked() {
+                        open = Some(kind);
+                    }
                 }
-                let (label, tone) = self.device_tone(kind);
-                let model = self.model(kind);
-                let look = self.look(kind);
-                let shown = match (self.active_effect(kind), look) {
-                    (Some(m), _) => m.name,
-                    (None, Look::Color(c)) => hex([c.r(), c.g(), c.b()]),
-                    _ => "No zone selected".to_owned(),
-                };
-                let right = if matches!(tone, Tone::Good) { (shown, Tone::Neutral) } else { (label.into(), tone) };
-                let row = device_row(ui, name, &model, look, &right.0, right.1);
-                if row.hovered() {
-                    peek = Some(kind);
-                }
-                if row.clicked() {
-                    open = Some(kind);
-                }
-            }
+            });
         });
         self.peek = peek;
         if let Some(kind) = open {
@@ -483,12 +470,180 @@ impl App {
         }
     }
 
+    /// The controls next to the case view: one effect, color and brightness for every device.
+    fn all_devices(&mut self, ui: &mut Ui) {
+        ui.add_space(2.0);
+        let modes: Vec<String> = KINDS.map(|(k, _)| effect_mut(&mut self.cfg, k).mode.clone()).into();
+        let mixed = modes.iter().any(|m| *m != modes[0]);
+        let mut mode = if mixed { "\u{1}".to_owned() } else { modes[0].clone() };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("All devices").size(15.0).family(semi()).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                effect_combo(ui, "all-effect", &mut mode, &self.all_effects(), mixed);
+            });
+        });
+        if mode != "\u{1}" && (mixed || mode != modes[0]) {
+            for (k, _) in KINDS {
+                effect_mut(&mut self.cfg, k).mode = mode.clone();
+            }
+        }
+        ui.add_space(6.0);
+
+        let active: Vec<(i32, sdk::Mode)> = KINDS.iter().filter_map(|(k, _)| Some((*k, self.active_effect(*k)?))).collect();
+        let takes_color = active.len() < KINDS.len() || active.iter().any(|(_, m)| m.takes_color());
+        let own_colors = active.len() == KINDS.len() && !takes_color;
+        if own_colors {
+            sub(ui, "This effect brings its own colors. The devices run it by themselves.");
+            ui.add_space(6.0);
+        } else {
+            let before = self.all_color;
+            picker(ui, &mut self.all_color, &mut self.hsv);
+            ui.add_space(4.0);
+            let picked = presets(ui, &mut self.all_color);
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                hex_field(ui, &mut self.all_color, &mut self.hex);
+                rgb_fields(ui, &mut self.all_color);
+            });
+            // A click on the preset already shown still counts: the devices may have other colors by now.
+            if picked || self.all_color != before {
+                self.cfg.ram_color = self.all_color;
+                self.cfg.board_color = self.all_color;
+                self.cfg.gpu_color = self.all_color;
+            }
+        }
+        // Speed and direction of the first device whose effect has one; a change applies to all devices.
+        if let Some((k0, _)) = active.iter().find(|(_, m)| m.flags & sdk::MODE_FLAG_HAS_SPEED != 0) {
+            let mut speed = effect_mut(&mut self.cfg, *k0).speed;
+            ui.add_space(4.0);
+            if level_slider(ui, "Speed", &mut speed, 0, "", |_| ACCENT) {
+                for (k, _) in KINDS {
+                    effect_mut(&mut self.cfg, k).speed = speed;
+                }
+            }
+        }
+        if let Some((k0, d)) = active.iter().find_map(|(k, m)| Some((*k, m.directions()?))).filter(|_| own_colors) {
+            ui.add_space(4.0);
+            let mut rev = effect_mut(&mut self.cfg, k0).reverse;
+            setting_row(ui, "Direction", "", |ui| {
+                egui::ComboBox::from_id_salt("all-direction").selected_text(d[rev as usize].1).width(130.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut rev, false, d[0].1);
+                    ui.selectable_value(&mut rev, true, d[1].1);
+                });
+            });
+            if rev != effect_mut(&mut self.cfg, k0).reverse {
+                for (k, _) in KINDS {
+                    effect_mut(&mut self.cfg, k).reverse = rev;
+                }
+            }
+        }
+        if !own_colors {
+            ui.add_space(4.0);
+            let c = rgb(self.all_color);
+            level_slider(ui, "Brightness", &mut self.cfg.brightness, 10, " %", |x| {
+                Color32::from_rgb(0x1C, 0x1C, 0x1F).lerp_to_gamma(c, 0.1 + 0.9 * x)
+            });
+        }
+    }
+
+    /// Saved looks as small pictures of the case. A click applies one; the current look can be added.
+    fn scenes_section(&mut self, ui: &mut Ui) {
+        const PER_ROW: usize = 5;
+        section_title(ui, "Scenes");
+        let now = self.cfg.scene("");
+        let known = self.cfg.scenes.iter().any(|s| s.same_look(&now));
+        let gap = 8.0;
+        let size = Vec2::new((ui.available_width() - gap * (PER_ROW as f32 - 1.0)) / PER_ROW as f32, 92.0);
+        let mut apply = None;
+        let mut delete = None;
+        let tiles = self.cfg.scenes.len() + !known as usize;
+        let mut scenes = self.cfg.scenes.clone();
+        for row in 0..tiles.div_ceil(PER_ROW) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for i in row * PER_ROW..((row + 1) * PER_ROW).min(tiles) {
+                    let Some(scene) = scenes.get_mut(i) else {
+                        if add_tile(ui, size).clicked() {
+                            apply = Some(usize::MAX);
+                        }
+                        continue;
+                    };
+                    let mut look = self.cfg.clone();
+                    look.apply_scene(scene);
+                    let lit = self.lit_for(&look);
+                    let resp = scene_tile(ui, size, &scene.name, &lit, scene.same_look(&now));
+                    // The menu opens with a right click or with the dots that show while the pointer is on the tile.
+                    let dots = Rect::from_min_size(resp.rect.right_top() + Vec2::new(-28.0, 4.0), Vec2::splat(24.0));
+                    let menu = ui.interact(dots, resp.id.with("menu"), Sense::click()).on_hover_text("Rename or delete");
+                    let popup = |ui: &mut Ui, scene: &mut config::Scene| {
+                        ui.set_min_width(170.0);
+                        field_label(ui, "Name");
+                        ui.add(TextEdit::singleline(&mut scene.name).desired_width(154.0).char_limit(24).margin(Margin::symmetric(8, 6)));
+                        ui.add_space(4.0);
+                        if ui.button("Replace with current look").clicked() {
+                            *scene = self.cfg.scene(&scene.name);
+                            ui.close();
+                        }
+                        if ui.button("Delete").clicked() {
+                            ui.close();
+                            return true;
+                        }
+                        false
+                    };
+                    let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+                    let a = egui::Popup::menu(&menu).close_behavior(close).show(|ui| popup(ui, scene));
+                    let b = egui::Popup::context_menu(&resp).close_behavior(close).show(|ui| popup(ui, scene));
+                    if a.is_some_and(|r| r.inner) || b.is_some_and(|r| r.inner) {
+                        delete = Some(i);
+                    }
+                    if resp.contains_pointer() || menu.contains_pointer() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&menu)) {
+                        let c = if menu.hovered() { TEXT } else { DIM };
+                        for k in -1..=1 {
+                            ui.painter().circle_filled(dots.center() + Vec2::new(k as f32 * 5.0, 0.0), 1.6, c);
+                        }
+                    }
+                    if resp.clicked() {
+                        apply = Some(i);
+                    }
+                }
+            });
+        }
+        if let Some(i) = delete {
+            scenes.remove(i);
+        }
+        if scenes != self.cfg.scenes {
+            self.cfg.scenes = scenes;
+        }
+        match apply {
+            Some(usize::MAX) => {
+                let free = (1..).map(|n| format!("Scene {n}")).find(|n| self.cfg.scenes.iter().all(|s| s.name != *n));
+                let scene = self.cfg.scene(&free.unwrap_or_default());
+                self.cfg.scenes.push(scene);
+            }
+            Some(i) if delete.is_none() => {
+                if let Some(s) = self.cfg.scenes.get(i).cloned() {
+                    self.cfg.apply_scene(&s);
+                    self.all_color = s.ram_color;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn lit(&self) -> [(i32, Light); 3] {
+        self.lit_for(&self.cfg)
+    }
+
+    /// What the case view shows for a config, which can be a scene that is not active.
+    fn lit_for(&self, cfg: &Config) -> [(i32, Light); 3] {
         KINDS.map(|(k, _)| {
-            let active = self.active_effect(k);
-            let effect = effect_mut(&mut self.cfg.clone(), k).clone();
+            let active = self.active_effect_for(cfg, k);
+            let effect = effect_mut(&mut cfg.clone(), k).clone();
+            let look = self.look_for(cfg, k);
             let light = Light {
-                look: self.look(k),
+                look,
+                // The slider position, not the LED power: that is how bright it looks.
+                level: if look == Look::Spectrum { 1.0 } else { cfg.brightness.clamp(10, 100) as f32 / 100.0 },
                 motion: active.as_ref().map_or(Motion::Still, Motion::of),
                 speed: if active.as_ref().is_some_and(|m| m.flags & sdk::MODE_FLAG_HAS_SPEED != 0) { effect.speed } else { 50 },
                 reverse: effect.reverse && active.is_some_and(|m| m.directions().is_some()),
@@ -499,13 +654,20 @@ impl App {
 
     /// The chosen color, not the white-balanced output: the correction makes the LED look like the chosen color.
     fn look(&self, kind: i32) -> Look {
-        let mut c = self.cfg.clone();
+        self.look_for(&self.cfg, kind)
+    }
+
+    fn look_for(&self, cfg: &Config, kind: i32) -> Look {
+        let mut c = cfg.clone();
+        let effect = effect_mut(&mut c, kind).mode.clone();
         let (enabled, color, _) = dev_mut(&mut c, kind);
-        match self.active_effect(kind) {
+        match self.active_effect_for(cfg, kind) {
             _ if !*enabled => Look::Off,
+            // Offline nobody says what the effect looks like, so go by its name.
+            None if self.found(kind).is_empty() && config::brings_colors(&effect) => Look::Spectrum,
             Some(m) if !m.takes_color() => Look::Spectrum,
             // Without an effect only the selected zones change, so with none selected nothing does.
-            None if kind == TYPE_MOTHERBOARD && !self.cfg.board_zones.values().any(|z| z.apply) => Look::Off,
+            None if kind == TYPE_MOTHERBOARD && !cfg.board_zones.values().any(|z| z.apply) => Look::Off,
             _ => Look::Color(rgb(*color)),
         }
     }
@@ -520,7 +682,11 @@ impl App {
 
     /// The effect the devices run for the configured one: the same or a similar one (otherwise the static color applies).
     fn active_effect(&self, kind: i32) -> Option<sdk::Mode> {
-        let mode = effect_mut(&mut self.cfg.clone(), kind).mode.clone();
+        self.active_effect_for(&self.cfg, kind)
+    }
+
+    fn active_effect_for(&self, cfg: &Config, kind: i32) -> Option<sdk::Mode> {
+        let mode = effect_mut(&mut cfg.clone(), kind).mode.clone();
         let effects = self.effects(kind);
         config::find_effect(&effects, &mode).map(|i| effects[i].clone())
     }
@@ -544,17 +710,28 @@ impl App {
         let model = self.model(kind);
         let lit = self.lit();
         let mut open = None;
+        let mut enabled = *dev_mut(&mut self.cfg, kind).0;
         panel(ui, Margin::same(12), LINE, |ui| {
             ui.horizontal_top(|ui| {
-                open = rig(ui, Vec2::new(198.0, 180.0), lit, Some(kind));
-                ui.add_space(14.0);
+                let w = (ui.available_width() - 360.0).clamp(280.0, 376.0); // the same place as on the overview
+                open = rig(ui, Vec2::new(w, w / 1.1), lit, Some(kind), self.cfg.dual_chamber);
+                ui.add_space(12.0);
                 ui.vertical(|ui| {
-                    ui.add_space(6.0);
-                    page_header(ui, name, &model);
+                    ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        toggle(ui, dev_mut(&mut self.cfg, kind).0);
-                        ui.label(RichText::new("Controlled by Trueglow").color(DIM));
+                        ui.label(RichText::new(name).size(20.0).family(semi()).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            toggle(ui, dev_mut(&mut self.cfg, kind).0).on_hover_text("Controlled by Trueglow");
+                        });
                     });
+                    sub(ui, &model);
+                    enabled = *dev_mut(&mut self.cfg, kind).0;
+                    ui.add_space(6.0);
+                    if enabled {
+                        self.device_controls(ui, kind);
+                    } else {
+                        sub(ui, "Trueglow leaves this device alone. Turn on the switch to control it.");
+                    }
                 });
             });
         });
@@ -564,76 +741,8 @@ impl App {
         }
         ui.add_space(20.0);
 
-        let enabled = *dev_mut(&mut self.cfg, kind).0;
-        let choices = self.effects(kind);
-        let names: Vec<String> = choices.iter().map(|m| m.name.clone()).collect();
-        let connected = self.client.is_some();
         ui.add_enabled_ui(enabled, |ui| {
-            let eff = effect_mut(&mut self.cfg, kind);
-            let current = config::find_effect(&choices, &eff.mode).map(|i| &choices[i]);
-            let mut desc = match current {
-                _ if choices.is_empty() && !connected => "Connect to OpenRGB to see the effects of this device.".to_owned(),
-                _ if choices.is_empty() => "This device offers no effects.".to_owned(),
-                None if eff.mode.is_empty() => "A fixed color.".to_owned(),
-                None => format!("This device has no {}, so the static color is used.", eff.mode),
-                Some(m) if m.name != eff.mode => format!("This device has no {}, so it runs {} instead.", eff.mode, m.name),
-                Some(m) if m.takes_color() => "Runs on the device itself, in the color below.".to_owned(),
-                Some(_) => "Runs on the device itself, with its own colors.".to_owned(),
-            };
-            if kind == TYPE_MOTHERBOARD && current.is_some() {
-                desc.push_str(" Applies to every zone of the board.");
-            }
-            section(ui, Some("Effect"), |ui| {
-                setting_row(ui, "Effect", &desc, |ui| effect_combo(ui, ("effect", kind), &mut eff.mode, &names, false));
-                if current.is_some_and(|m| m.flags & sdk::MODE_FLAG_HAS_SPEED != 0) {
-                    divider(ui);
-                    setting_row(ui, "Speed", "", |ui| {
-                        ui.label(RichText::new("Fast").color(DIM).size(12.5));
-                        ui.spacing_mut().slider_width = 220.0;
-                        ui.add(egui::Slider::new(&mut eff.speed, 0..=100).show_value(false).trailing_fill(true));
-                        ui.label(RichText::new("Slow").color(DIM).size(12.5));
-                    });
-                }
-                if let Some(d) = current.and_then(|m| m.directions()) {
-                    divider(ui);
-                    setting_row(ui, "Direction", "", |ui| {
-                        egui::ComboBox::from_id_salt(("direction", kind))
-                            .selected_text(d[eff.reverse as usize].1)
-                            .width(170.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut eff.reverse, false, d[0].1);
-                                ui.selectable_value(&mut eff.reverse, true, d[1].1);
-                            });
-                    });
-                }
-            });
-            ui.add_space(20.0);
-            let shows_color = current.is_none_or(|m| m.takes_color());
-
-            let (_, color, cal) = dev_mut(&mut self.cfg, kind);
-            if shows_color {
-            section(ui, Some("Color"), |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(280.0);
-                        picker(ui, color, &mut self.hsv);
-                    });
-                    ui.add_space(20.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        field_label(ui, "Hex");
-                        hex_field(ui, color, &mut self.hex);
-                        ui.add_space(10.0);
-                        field_label(ui, "RGB");
-                        rgb_fields(ui, color);
-                        ui.add_space(10.0);
-                        field_label(ui, "Presets");
-                        presets(ui, color);
-                    });
-                });
-            });
-            ui.add_space(20.0);
-            }
+            let (_, _, cal) = dev_mut(&mut self.cfg, kind);
             section(ui, Some("White balance"), |ui| {
                 sub(ui, "Corrects how this device renders white. Applies to every color you pick.");
                 ui.add_space(8.0);
@@ -658,6 +767,57 @@ impl App {
                 self.zones_section(ui);
             }
         });
+    }
+
+    /// Effect, color and speed of one device, next to the case view.
+    fn device_controls(&mut self, ui: &mut Ui, kind: i32) {
+        let choices = self.effects(kind);
+        let names: Vec<String> = choices.iter().map(|m| m.name.clone()).collect();
+        let connected = self.client.is_some();
+        let eff = effect_mut(&mut self.cfg, kind);
+        setting_row(ui, "Effect", "", |ui| effect_combo(ui, ("effect", kind), &mut eff.mode, &names, false));
+        let current = config::find_effect(&choices, &eff.mode).map(|i| &choices[i]);
+        let mut hint = match current {
+            _ if choices.is_empty() && !connected => "Connect to OpenRGB to see the effects of this device.".to_owned(),
+            _ if choices.is_empty() => "This device offers no effects.".to_owned(),
+            None if eff.mode.is_empty() => String::new(),
+            None => format!("This device has no {}, so the static color is used.", eff.mode),
+            Some(m) if m.name != eff.mode => format!("This device has no {}, so it runs {} instead.", eff.mode, m.name),
+            Some(m) if m.takes_color() => String::new(),
+            Some(_) => "This effect brings its own colors.".to_owned(),
+        };
+        if kind == TYPE_MOTHERBOARD && current.is_some() {
+            hint = format!("{hint} It applies to every zone of the board.").trim_start().to_owned();
+        }
+        if !hint.is_empty() {
+            sub(ui, &hint);
+        }
+        ui.add_space(4.0);
+        if current.is_none_or(|m| m.takes_color()) {
+            let color = dev_mut(&mut self.cfg, kind).1;
+            picker(ui, color, &mut self.hsv);
+            ui.add_space(4.0);
+            presets(ui, color);
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                hex_field(ui, color, &mut self.hex);
+                rgb_fields(ui, color);
+            });
+        }
+        let eff = effect_mut(&mut self.cfg, kind);
+        if current.is_some_and(|m| m.flags & sdk::MODE_FLAG_HAS_SPEED != 0) {
+            ui.add_space(4.0);
+            level_slider(ui, "Speed", &mut eff.speed, 0, "", |_| ACCENT);
+        }
+        if let Some(d) = current.and_then(|m| m.directions()) {
+            ui.add_space(4.0);
+            setting_row(ui, "Direction", "", |ui| {
+                egui::ComboBox::from_id_salt(("direction", kind)).selected_text(d[eff.reverse as usize].1).width(130.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut eff.reverse, false, d[0].1);
+                    ui.selectable_value(&mut eff.reverse, true, d[1].1);
+                });
+            });
+        }
     }
 
     fn zones_section(&mut self, ui: &mut Ui) {
@@ -821,23 +981,36 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         page_header(ui, "Settings", "");
-        let (installed, busy, err) = {
-            let t = self.task.lock().unwrap();
-            (t.installed, t.busy, t.err.clone())
-        };
-        section(ui, Some("Startup"), |ui| {
-            setting_row(ui, "Autostart", "Applies your colors at boot, at logon and after sleep. No window.", |ui| {
-                let mut on = installed == Some(true);
-                if ui.add_enabled_ui(!busy && installed.is_some(), |ui| toggle(ui, &mut on)).inner.clicked() {
-                    self.set_autostart(ctx, on);
-                }
-                if busy {
-                    ui.label(RichText::new("Waiting for approval").color(DIM).size(12.5));
-                }
-            });
-            if let Some(e) = err {
-                ui.label(RichText::new(e).color(RED).size(12.5));
+        section(ui, Some("Startup and shutdown"), |ui| {
+            if let Some(on) = task_row(ui, &self.task, "Autostart", "Applies your colors at boot, at logon and after sleep. No window.", true) {
+                self.set_autostart(ctx, on);
             }
+            divider(ui);
+            // Without autostart nothing would turn the LEDs back on, so it can only be turned off then.
+            let autostart = self.task.lock().unwrap().installed == Some(true);
+            let desc = if autostart {
+                "Turns the LEDs off when Windows shuts down or restarts."
+            } else {
+                "Needs Autostart, which brings the colors back at the next start."
+            };
+            if let Some(on) = task_row(ui, &self.off_task, "Lights off at shutdown", desc, autostart) {
+                spawn_task_job(Task::LightsOff, self.off_task.clone(), ctx.clone(), Some(on));
+            }
+            divider(ui);
+            let desc = "Turns the LEDs off when you lock the PC and back on when you unlock it.";
+            if let Some(on) = task_row(ui, &self.lock_task, "Lights off while locked", desc, true) {
+                spawn_task_job(Task::Locked, self.lock_task.clone(), ctx.clone(), Some(on));
+            }
+        });
+        ui.add_space(20.0);
+        section(ui, Some("Case view"), |ui| {
+            setting_row(ui, "Case", "Only changes the drawing, so it looks more like your PC.", |ui| {
+                let names = ["Tower", "Dual chamber"];
+                egui::ComboBox::from_id_salt("case").selected_text(names[self.cfg.dual_chamber as usize]).width(170.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cfg.dual_chamber, false, names[0]);
+                    ui.selectable_value(&mut self.cfg.dual_chamber, true, names[1]);
+                });
+            });
         });
         ui.add_space(20.0);
         section(ui, Some("Connection"), |ui| {
@@ -936,9 +1109,20 @@ impl App {
         if self.status_at.elapsed() > Duration::from_secs(2) {
             self.status = Status::read();
             self.status_at = Instant::now();
+            // Follow changes from outside, such as `--scene` from a shortcut. Unsaved changes here win.
+            if self.wizard.is_none() && self.cfg == self.saved {
+                if let Some(fresh) = Config::read().filter(|c| *c != self.saved) {
+                    self.cfg = fresh.clone();
+                    self.saved = fresh;
+                }
+            }
         }
-        if self.client.is_none() && self.last_connect.elapsed() > Duration::from_secs(3) {
-            self.connect();
+        if let Some(res) = self.connecting.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.connecting = None;
+            self.connected(res);
+        }
+        if self.client.is_none() && self.connecting.is_none() && self.last_connect.elapsed() > Duration::from_secs(3) {
+            self.connect_later(ctx);
         }
         self.fit_zoom(ctx);
         let case_view = matches!(self.page, Page::Overview | Page::Device(_)) && !ctx.input(|i| i.viewport().minimized == Some(true));
@@ -954,7 +1138,7 @@ impl App {
             ctx,
             |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                    ui.set_max_width(PAGE_W);
+                    ui.set_max_width(PAGE_W.min(ui.available_width()));
                     match self.page {
                         Page::Overview => self.overview(ui),
                         Page::Device(kind) => self.device_page(ui, kind),
@@ -1000,16 +1184,24 @@ impl App {
     }
 }
 
-/// Queries (and optionally installs/removes) the autostart task off the UI thread.
-fn spawn_task_job(task: Arc<Mutex<TaskInfo>>, ctx: egui::Context, install: Option<bool>) {
+type Dialed = Result<(sdk::Client, Vec<sdk::Device>), String>;
+
+fn dial() -> Dialed {
+    let mut c = sdk::Client::connect(Duration::from_millis(300))?;
+    let d = c.devices()?;
+    Ok((c, d))
+}
+
+/// Queries (and optionally installs/removes) a scheduled task off the UI thread.
+fn spawn_task_job(kind: Task, task: Arc<Mutex<TaskInfo>>, ctx: egui::Context, install: Option<bool>) {
     task.lock().unwrap().busy = install.is_some();
     std::thread::spawn(move || {
         let err = match install {
-            Some(true) => sys::install_task().err(),
-            Some(false) => sys::remove_task().err(),
+            Some(true) => sys::install_task(kind).err(),
+            Some(false) => sys::remove_task(kind).err(),
             None => None,
         };
-        let installed = sys::task_installed();
+        let installed = sys::task_installed(kind);
         *task.lock().unwrap() = TaskInfo { installed: Some(installed), busy: false, err };
         ctx.request_repaint();
     });
@@ -1116,6 +1308,8 @@ fn style(ctx: &egui::Context) {
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
     }
     ctx.set_fonts(fonts);
+    // Everything below styles the active theme only; without this, Windows in light mode shows egui's light widgets.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.options_mut(|o| o.zoom_with_keyboard = false); // zoom follows the window size
 
     let mut v = egui::Visuals::dark();
@@ -1169,6 +1363,27 @@ fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(14.0);
 }
 
+/// Settings row with the switch of a scheduled task. Returns the new state after a click.
+fn task_row(ui: &mut Ui, task: &Mutex<TaskInfo>, title: &str, desc: &str, can_enable: bool) -> Option<bool> {
+    let (installed, busy, err) = {
+        let t = task.lock().unwrap();
+        (t.installed, t.busy, t.err.clone())
+    };
+    let mut on = installed == Some(true);
+    let usable = !busy && installed.is_some() && (on || can_enable);
+    let mut clicked = false;
+    setting_row(ui, title, desc, |ui| {
+        clicked = ui.add_enabled_ui(usable, |ui| toggle(ui, &mut on)).inner.clicked();
+        if busy {
+            ui.label(RichText::new("Waiting for approval").color(DIM).size(12.5));
+        }
+    });
+    if let Some(e) = err {
+        ui.label(RichText::new(e).color(RED).size(12.5));
+    }
+    clicked.then_some(on)
+}
+
 /// Heading above a group; it sits outside the container like in the Windows settings app.
 fn section_title(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).size(13.5).family(semi()).color(TEXT));
@@ -1192,14 +1407,6 @@ fn section(ui: &mut Ui, title: Option<&str>, add: impl FnOnce(&mut Ui)) {
         section_title(ui, t);
     }
     panel(ui, Margin::symmetric(16, 12), LINE, add);
-}
-
-/// A container for full-width clickable rows.
-fn list(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    panel(ui, Margin::same(4), LINE, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        add(ui)
-    });
 }
 
 /// A warning row that asks for one action.
@@ -1265,6 +1472,10 @@ fn nav_item(ui: &mut Ui, label: &str, dot: Option<Look>, active: bool) -> egui::
     p.rect_filled(rect, CornerRadius::same(6), fill);
     let color = if active || resp.hovered() { TEXT } else { NAV_TEXT };
     p.text(rect.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), color);
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, NAV_TEXT), StrokeKind::Inside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
     if let Some(look) = dot {
         let at = rect.right_center() - Vec2::new(14.0, 0.0);
         match look {
@@ -1303,11 +1514,11 @@ fn text_mid(size: f32) -> f32 {
     size * 0.72
 }
 
-/// Overview row: color swatch, name and model, then the hex value or a state, and a chevron.
-fn device_row(ui: &mut Ui, name: &str, model: &str, swatch: Look, right: &str, tone: Tone) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+/// Overview tile: color swatch, name and below it the hex value, the effect or a problem.
+fn device_tile(ui: &mut Ui, name: &str, swatch: Look, value: &str, tone: Tone) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
     let p = ui.painter();
-    if resp.hovered() {
+    if resp.hovered() || resp.has_focus() {
         p.rect_filled(rect, CornerRadius::same(6), SURFACE2);
     }
     let cy = rect.center().y;
@@ -1322,20 +1533,88 @@ fn device_row(ui: &mut Ui, name: &str, model: &str, swatch: Look, right: &str, t
             p.rect_stroke(sw, CornerRadius::same(6), Stroke::new(1.0_f32, LINE2), StrokeKind::Inside);
         }
     }
-    let x = sw.right() + 14.0;
+    let mut x = sw.right() + 12.0;
     p.text(Pos2::new(x, cy - 9.0), Align2::LEFT_CENTER, name, FontId::new(14.0, semi()), TEXT);
-    p.text(Pos2::new(x, cy + 10.0), Align2::LEFT_CENTER, model, FontId::proportional(12.5), DIM);
-    p.text(rect.right_center() - Vec2::new(16.0, 0.0), Align2::CENTER_CENTER, "›", FontId::proportional(18.0), DIM);
     let neutral = matches!(tone, Tone::Neutral);
-    let font = if right.starts_with('#') { FontId::monospace(12.5) } else { FontId::proportional(13.0) };
-    let (font, color) = if neutral { (font, DIM) } else { (FontId::proportional(13.0), TEXT) };
-    let g = p.layout_no_wrap(right.to_owned(), font, color);
-    let tx = rect.right() - 34.0 - g.size().x;
     if !neutral {
-        p.circle_filled(Pos2::new(tx - 10.0, cy - g.size().y / 2.0 + text_mid(13.0)), 3.5, tone_color(tone));
+        p.circle_filled(Pos2::new(x + 3.5, cy + 11.0), 3.5, tone_color(tone));
+        x += 14.0;
     }
-    p.galley(Pos2::new(tx, cy - g.size().y / 2.0), g, color);
+    let font = if value.starts_with('#') { FontId::monospace(12.0) } else { FontId::proportional(12.5) };
+    p.text(Pos2::new(x, cy + 10.0), Align2::LEFT_CENTER, value, font, if neutral { DIM } else { TEXT });
+    p.text(rect.right_center() - Vec2::new(14.0, 0.0), Align2::CENTER_CENTER, "›", FontId::proportional(18.0), DIM);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Scene picture with its name. The active one has a light outline; the accent stays reserved for state.
+fn scene_tile(ui: &mut Ui, size: Vec2, name: &str, lit: &[(i32, Light); 3], active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter_at(rect.expand(1.0));
+    let r = CornerRadius::same(8);
+    p.rect_filled(rect, r, if resp.contains_pointer() { SURFACE2 } else { SURFACE });
+    let pic = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 28.0));
+    p.rect_filled(pic, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, Color32::from_rgb(0x0C, 0x0C, 0x0E));
+    scene_lights(&p.with_clip_rect(pic), pic, lit);
+    let stroke = if active || resp.has_focus() { TEXT } else { LINE };
+    p.rect_stroke(rect, r, Stroke::new(if active { 1.5_f32 } else { 1.0 }, stroke), StrokeKind::Inside);
+    let color = if active { TEXT } else { NAV_TEXT };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), FontId::proportional(13.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(size.x - 20.0);
+    let g = p.layout_job(job);
+    p.galley(Pos2::new(rect.left() + 10.0, rect.bottom() - 14.0 - g.size().y / 2.0), g, color);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, name));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Empty slot at the end of the scenes that saves the current look.
+fn add_tile(ui: &mut Ui, size: Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let on = resp.hovered() || resp.has_focus();
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(8), if on { HOVER } else { BG }, Stroke::new(1.0_f32, if on { DIM } else { LINE2 }), StrokeKind::Inside);
+    let c = if on { TEXT } else { DIM };
+    let at = rect.center() - Vec2::new(0.0, 10.0);
+    p.line_segment([at - Vec2::new(7.0, 0.0), at + Vec2::new(7.0, 0.0)], Stroke::new(1.5_f32, c));
+    p.line_segment([at - Vec2::new(0.0, 7.0), at + Vec2::new(0.0, 7.0)], Stroke::new(1.5_f32, c));
+    p.text(rect.center() + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, "Save current look", FontId::proportional(12.5), c);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Save current look"));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Labelled slider up to 100. `track` colors the part left of the knob by position. Returns true on a change.
+fn level_slider(ui: &mut Ui, label: &str, value: &mut u8, min: u8, unit: &str, track: impl Fn(f32) -> Color32) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click_and_drag());
+    let bar = Rect::from_min_max(Pos2::new(rect.left() + 84.0, rect.center().y - 3.0), Pos2::new(rect.right() - 48.0, rect.center().y + 3.0));
+    let span = (100 - min) as f32;
+    let old = *value;
+    let mut v = old.clamp(min, 100);
+    if let Some(p) = resp.interact_pointer_pos() {
+        v = min + (((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * span).round() as u8;
+    }
+    if resp.has_focus() {
+        // Keep the arrow keys here instead of moving the focus.
+        let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+        let (l, r) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+        v = (v as i32 - l as i32 + r as i32).clamp(min as i32, 100) as u8;
+    }
+    *value = v;
+    let x = (v - min) as f32 / span;
+    let p = ui.painter();
+    p.rect_filled(bar, CornerRadius::same(3), LINE2);
+    let knob = Pos2::new(bar.left() + bar.width() * x, bar.center().y);
+    gradient(p, Rect::from_min_max(bar.min, Pos2::new(knob.x, bar.bottom())), |t| track(t * x));
+    p.circle_filled(knob, 8.0, Color32::from_rgb(0xF2, 0xF2, 0xF3));
+    if resp.has_focus() {
+        p.circle_stroke(knob, 10.5, Stroke::new(1.0_f32, TEXT));
+    }
+    p.text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), DIM);
+    p.text(rect.right_center(), Align2::RIGHT_CENTER, format!("{v}{unit}"), FontId::proportional(13.0), TEXT);
+    resp.widget_info(|| egui::WidgetInfo::slider(true, v as f64, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    v != old
 }
 
 /// "Static color" plus the given hardware effects. `mixed` shows "Mixed" until something is picked.
@@ -1449,7 +1728,9 @@ fn rgb_fields(ui: &mut Ui, color: &mut [u8; 3]) {
 fn presets(ui: &mut Ui, color: &mut [u8; 3]) -> bool {
     let mut picked = false;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        // All of them fit in one row, also next to the case view.
+        let n = PRESETS.len() as f32;
+        ui.spacing_mut().item_spacing = Vec2::new(((ui.available_width() - 26.0 * n) / (n - 1.0) - 0.1).clamp(2.0, 8.0), 8.0);
         for p in PRESETS {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
             ui.painter().circle_filled(rect.center(), 11.0, rgb(p));

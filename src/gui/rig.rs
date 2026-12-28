@@ -35,6 +35,8 @@ impl Motion {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Light {
     pub look: Look,
+    /// Brightness from 0 to 1.
+    pub level: f32,
     pub motion: Motion,
     pub speed: u8,
     pub reverse: bool,
@@ -84,37 +86,52 @@ fn scale(c: Color32, k: f32) -> [u8; 3] {
     [c.r(), c.g(), c.b()].map(|v| (v as f32 * k.clamp(0.0, 1.0)) as u8)
 }
 
-/// Adds a soft round light. The alpha of 0 makes it additive, so lights mix like real ones.
-fn glow(mesh: &mut Mesh, at: Pos2, radius: f32, c: Color32, strength: f32) {
-    const RINGS: [f32; 5] = [0.12, 0.28, 0.5, 0.75, 1.0];
-    const SEGS: u32 = 24;
-    let shade = |r: f32| {
-        let [r, g, b] = scale(c, strength * (1.0 - r) * (1.0 - r));
-        Color32::from_rgba_premultiplied(r, g, b, 0)
-    };
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(at, shade(0.0));
-    for (k, r) in RINGS.into_iter().enumerate() {
-        for s in 0..SEGS {
-            let dir = Vec2::angled(s as f32 / SEGS as f32 * std::f32::consts::TAU);
-            mesh.colored_vertex(at + dir * radius * r, shade(r));
-            let next = (s + 1) % SEGS;
-            let outer = base + 1 + k as u32 * SEGS;
-            if k == 0 {
-                mesh.add_triangle(base, outer + s, outer + next);
-            } else {
-                let inner = outer - SEGS;
-                mesh.add_triangle(inner + s, outer + s, outer + next);
-                mesh.add_triangle(inner + s, outer + next, inner + next);
+/// A soft round light: position, radius, color and strength in the middle.
+type Glow = (Pos2, f32, Color32, f32);
+
+/// Draws all lights as one mesh over `area`. The alpha of 0 makes it additive, so lights mix like real ones.
+/// One mesh per light would be simpler, but egui dithers every mesh, and dozens on top of each other
+/// add up to a visible pattern.
+fn draw_glow(p: &egui::Painter, area: Rect, lights: &[Glow]) {
+    const CELL: f32 = 5.0;
+    if lights.iter().all(|l| l.3 <= 0.0) {
+        return;
+    }
+    let (nx, ny) = ((area.width() / CELL).ceil() as u32, (area.height() / CELL).ceil() as u32);
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(((nx + 1) * (ny + 1)) as usize);
+    for y in 0..=ny {
+        for x in 0..=nx {
+            let at = area.min + area.size() * Vec2::new(x as f32 / nx as f32, y as f32 / ny as f32);
+            let mut sum = [0.0_f32; 3];
+            for &(pos, radius, c, strength) in lights {
+                let d2 = at.distance_sq(pos) / (radius * radius);
+                if d2 < 1.0 {
+                    let k = strength * (1.0 - d2.sqrt()).powi(2);
+                    for (s, v) in sum.iter_mut().zip([c.r(), c.g(), c.b()]) {
+                        *s += v as f32 * k;
+                    }
+                }
+            }
+            // Bright spots approach full light softly instead of clipping, which keeps their hue.
+            let top = sum[0].max(sum[1]).max(sum[2]);
+            let k = if top > 0.0 { 200.0 * (1.0 - (-top / 200.0).exp()) / top } else { 0.0 };
+            let [r, g, b] = sum.map(|v| (v * k).round() as u8);
+            mesh.colored_vertex(at, Color32::from_rgba_premultiplied(r, g, b, 0));
+            if x < nx && y < ny {
+                let i = y * (nx + 1) + x;
+                mesh.add_triangle(i, i + 1, i + nx + 1);
+                mesh.add_triangle(i + 1, i + nx + 2, i + nx + 1);
             }
         }
     }
+    p.add(mesh);
 }
 
 /// Draws the case with every LED lit the way its device is set up. `focus` dims every other device,
 /// a changed device gets an outline for a moment. Returns the device type under the pointer and
 /// whether it was clicked.
-pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) -> Option<(i32, bool)> {
+pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>, dual_chamber: bool) -> Option<(i32, bool)> {
     let (area, resp) = ui.allocate_exact_size(size, Sense::click());
     let ctx = ui.ctx().clone();
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
@@ -122,23 +139,48 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
     // Layout in millimeters: a 440 x 400 case with the rear on the left and an ATX board (244 x 305).
     let s = (area.width() / 440.0).min(area.height() / 400.0);
     let origin = area.center() - Vec2::new(220.0, 200.0) * s;
-    let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(origin + Vec2::new(x, y) * s, Vec2::new(w, h) * s);
+    let rects = |o: Pos2| move |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + Vec2::new(x, y) * s, Vec2::new(w, h) * s);
+    let r = rects(origin);
     let grey = |v: u8| Color32::from_rgb(v, v, v + 2);
     let part = |rect: Rect, fill: Color32| {
         p.rect(rect, CornerRadius::same(2), fill, Stroke::new(1.0_f32, LINE2.gamma_multiply(0.8)), StrokeKind::Inside);
     };
-    let line = |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| {
-        p.line_segment([origin + Vec2::new(x0, y0) * s, origin + Vec2::new(x1, y1) * s], Stroke::new(1.0_f32, c));
+    let lines = |o: Pos2| {
+        let p = p.clone();
+        move |x0: f32, y0: f32, x1: f32, y1: f32, c: Color32| {
+            p.line_segment([o + Vec2::new(x0, y0) * s, o + Vec2::new(x1, y1) * s], Stroke::new(1.0_f32, c));
+        }
     };
+    let line = lines(origin);
 
     // Case, power supply cover and fans. The fans stay dark because Trueglow does not control them.
     p.rect(r(0.0, 0.0, 440.0, 400.0), CornerRadius::same(8), grey(0x0C), Stroke::new(1.0_f32, LINE2), StrokeKind::Inside);
-    part(r(8.0, 328.0, 424.0, 64.0), grey(0x13));
-    for i in 0..9 {
-        let x = 300.0 + i as f32 * 12.0;
-        line(x, 344.0, x, 376.0, grey(0x22));
+    // In a dual-chamber case the power supply sits behind the board, so there are fans at the bottom instead of a
+    // cover and a radiator at the top. The board moves down a little.
+    let down = if dual_chamber { 30.0 } else { 0.0 };
+    if dual_chamber {
+        part(r(60.0, 10.0, 336.0, 22.0), grey(0x14));
+        for i in 1..42 {
+            line(60.0 + i as f32 * 8.0, 13.0, 60.0 + i as f32 * 8.0, 29.0, grey(0x1E));
+        }
+        for i in 0..3 {
+            let x = 64.0 + i as f32 * 110.0;
+            part(r(x, 366.0, 106.0, 24.0), grey(0x14));
+            for k in 1..8 {
+                let at = x + 106.0 * k as f32 / 8.0;
+                line(at - 4.0, 371.0, at + 4.0, 385.0, grey(0x20));
+            }
+            p.rect_filled(r(x + 41.0, 373.0, 24.0, 10.0), CornerRadius::same(2), grey(0x1E));
+        }
+    } else {
+        part(r(8.0, 328.0, 424.0, 64.0), grey(0x13));
+        for i in 0..9 {
+            let x = 300.0 + i as f32 * 12.0;
+            line(x, 344.0, x, 376.0, grey(0x22));
+        }
     }
     for (x, y, h) in [(12.0, 24.0, 118.0), (404.0, 14.0, 98.0), (404.0, 116.0, 98.0), (404.0, 218.0, 98.0)] {
+        let y = y + down;
         part(r(x, y, 24.0, h), grey(0x14));
         for i in 1..8 {
             let at = y + h * i as f32 / 8.0;
@@ -147,7 +189,9 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
         p.rect_filled(r(x + 7.0, y + h / 2.0 - 12.0, 10.0, 24.0), CornerRadius::same(2), grey(0x1E));
     }
 
-    // Motherboard.
+    // Motherboard and everything on it.
+    let on_board = origin + Vec2::new(0.0, down) * s;
+    let (r, line) = (rects(on_board), lines(on_board));
     let board = r(46.0, 14.0, 244.0, 305.0);
     part(board, grey(0x15));
     for i in 0..6 {
@@ -209,7 +253,7 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
         (strip(sticks[1]), TYPE_DRAM, 8, 8, 0.055),
         (gpu_led, TYPE_GPU, 1, 10, 0.08),
     ];
-    let mut light = Mesh::default();
+    let mut light: Vec<Glow> = Vec::new();
     let mut cores = Vec::new();
     for (kind, l) in lit {
         let id = egui::Id::new(("rig", kind));
@@ -220,6 +264,7 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
             l.look = Look::Color(Color32::from_rgb(ch(0, c.r()), ch(1, c.g()), ch(2, c.b())));
         }
         let power = ctx.animate_bool_with_time(id.with("on"), l.look != Look::Off, 0.25);
+        let bright = ctx.animate_value_with_time(id.with("bright"), l.level, 0.2);
         let shown = 1.0 - 0.75 * ctx.animate_bool_with_time(id.with("dim"), focus.is_some_and(|f| f != kind), 0.25);
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         let t = ctx.data_mut(|d| {
@@ -239,14 +284,14 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
                     Rect::from_x_y_ranges(rect.left() + rect.width() * a..=rect.left() + rect.width() * b, rect.y_range())
                 };
                 let (c, level) = l.led(i * leds / n, leds, t);
-                let level = level * power * shown;
-                glow(&mut light, piece.center(), 95.0 * s, c, strength * level);
-                glow(&mut light, piece.center(), 20.0 * s, c, 1.5 * strength * level);
+                let level = level * power * shown * bright;
+                light.push((piece.center(), 95.0 * s, c, strength * level));
+                light.push((piece.center(), 20.0 * s, c, 1.5 * strength * level));
                 cores.push((piece, vertical, leds > 1, c, level));
             }
         }
     }
-    p.add(light);
+    draw_glow(&p, area, &light);
     for (piece, vertical, gap, c, level) in cores {
         let gap = if gap { 0.8 * s } else { 0.0 };
         let piece = piece.shrink2(if vertical { Vec2::new(0.0, gap) } else { Vec2::new(gap, 0.0) });
@@ -284,6 +329,40 @@ pub fn rig(ui: &mut Ui, size: Vec2, lit: [(i32, Light); 3], focus: Option<i32>) 
     Some((kind, clicked))
 }
 
+/// The same LEDs without the case, as a small still picture for a scene.
+pub fn scene_lights(p: &egui::Painter, area: Rect, lit: &[(i32, Light); 3]) {
+    let s = area.height() / 64.0;
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(area.center() + Vec2::new(x, y) * s, Vec2::new(w, h) * s);
+    let strips = [
+        (at(-40.0, -4.0, 2.0, 20.0), TYPE_MOTHERBOARD, 6),
+        (at(10.0, -22.0, 3.0, 34.0), TYPE_DRAM, 8),
+        (at(19.0, -22.0, 3.0, 34.0), TYPE_DRAM, 8),
+        (at(-26.0, 20.0, 66.0, 2.0), TYPE_GPU, 12),
+    ];
+    let mut light: Vec<Glow> = Vec::new();
+    let mut cores = Vec::new();
+    for (rect, kind, n) in strips {
+        let Some((_, l)) = lit.iter().find(|(k, _)| *k == kind) else { continue };
+        let vertical = rect.height() > rect.width();
+        for i in 0..n {
+            let (a, b) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+            let piece = if vertical {
+                Rect::from_x_y_ranges(rect.x_range(), rect.top() + rect.height() * a..=rect.top() + rect.height() * b)
+            } else {
+                Rect::from_x_y_ranges(rect.left() + rect.width() * a..=rect.left() + rect.width() * b, rect.y_range())
+            };
+            let (c, level) = l.led(i, n, 0.4);
+            let level = level * l.level;
+            light.push((piece.center(), 36.0 * s, c, 0.085 * level));
+            cores.push((piece, c, level));
+        }
+    }
+    draw_glow(p, area, &light);
+    for (piece, c, level) in cores {
+        p.rect_filled(piece, CornerRadius::ZERO, LED_OFF.lerp_to_gamma(c, level));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,7 +370,7 @@ mod tests {
     const RED_LIGHT: Look = Look::Color(Color32::from_rgb(255, 0, 0));
 
     fn light(look: Look, motion: Motion, reverse: bool) -> Light {
-        Light { look, motion, speed: 50, reverse }
+        Light { look, level: 1.0, motion, speed: 50, reverse }
     }
 
     #[test]

@@ -10,11 +10,14 @@ It was built to replace the slow OpenRGB integration of Lian Li L-Connect 3: L-C
 
 - Applies one color per device type: memory (DRAM), motherboard and graphics card.
 - Can run a hardware effect instead, such as Breathing or Spectrum Cycle. The effects are the ones OpenRGB lists for each device, and the controller plays them by itself, so no program has to keep running. On a motherboard, an effect covers every zone.
+- Dims all colors with one brightness slider.
+- Saves looks as scenes. Click one to apply it, or switch from a shortcut or macro key with `trueglow.exe --scene "Deep blue"`.
 - Corrects the white point per device. A warm/cool slider or a custom white point makes white look the same on every part.
 - Shows a view into the PC case with each part lit in its color. Effects play there as an animated preview, and the part you change or point at is highlighted.
 - Lets you choose which motherboard zones it controls. Zones you leave off keep their current colors.
 - Shows whether the OpenRGB service and the L-Connect services are running.
 - Installs an optional autostart task that runs at boot, at logon and after waking from sleep.
+- Can turn the LEDs off when Windows shuts down, for boards that keep them lit on standby power, and while the PC is locked.
 
 Fans, coolers, keyboards and mice are not supported.
 
@@ -45,6 +48,24 @@ On the first start, a short walkthrough helps you calibrate white for each devic
 Open Settings and turn on Autostart. After a UAC prompt, Trueglow registers a scheduled task that runs `trueglow.exe --apply` as SYSTEM with high priority. This mode has no window. It waits for the OpenRGB server, applies your colors or effects and then watches for about 90 seconds, in case another program resets them during startup. After that it exits, so nothing of Trueglow keeps running in the background.
 
 Each autostart run writes `trueglow.log` next to the exe.
+
+### Scenes
+
+A scene stores the color and effect of every device plus the brightness. White balance, motherboard zones and the switches per device stay as they are. Right-click a scene, or use the dots in its corner, to rename, replace or delete it.
+
+`trueglow.exe --scene NAME` applies a scene without opening a window and saves it as the current look, so the autostart uses it too. The exit code is 0 on success, 1 for an unknown name and 2 if OpenRGB cannot be reached. An open Trueglow window follows within two seconds.
+
+### Lights off at shutdown
+
+Some boards keep their LEDs lit after a shutdown because they still get standby power. Check the BIOS first: on ASRock boards, look for "Turn On Onboard LED in S5" and "Deep Sleep". If that does not help, turn on Lights off at shutdown in Settings. It needs Autostart, which brings the colors back at the next start.
+
+Trueglow then registers a second scheduled task that runs `trueglow.exe --off` when a shutdown or restart begins. It sets the devices and motherboard zones Trueglow controls to black. If Windows is still running after two minutes, for example because the shutdown was canceled, the colors come back. A shutdown with a delay of more than two minutes (`shutdown /t`) therefore leaves the LEDs on.
+
+Each run writes `trueglow-off.log` next to the exe.
+
+### Lights off while locked
+
+A third scheduled task runs `trueglow.exe --locked` when you lock the PC. It keeps the LEDs off and brings the colors back when you unlock it, then it exits. Its log is `trueglow-locked.log`.
 
 ### Working together with L-Connect
 

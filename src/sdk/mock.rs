@@ -237,3 +237,33 @@ fn applies_every_effect_and_returns_to_static() {
     let board = &c.devices().unwrap()[3];
     assert!(board.colors.iter().enumerate().all(|(i, c)| *c == if (161..167).contains(&i) { [0, 255, 0] } else { [0; 3] }));
 }
+
+/// Lights off from a static color and from an effect: controlled LEDs are black, other board zones keep their color.
+#[test]
+fn dark_turns_controlled_leds_off_and_back_on() {
+    use crate::config::{Config, Effect};
+    let mut c = Client::connect_to(start("127.0.0.1:0"), Duration::from_secs(2)).unwrap();
+    let mut board = c.devices().unwrap().remove(3);
+    c.apply(&mut board, &Want::leds(vec![[9; 3]; 247])).unwrap(); // someone else lights the headers
+    for effect in ["", "Breathing"] {
+        let e = Effect { mode: effect.into(), ..Effect::default() };
+        let cfg = Config { ram_effect: e.clone(), board_effect: e.clone(), gpu_effect: e, ..Config::default() };
+        for state in [&cfg, &cfg.dark(), &cfg] {
+            for d in &mut c.devices().unwrap() {
+                let want = state.desired(d).unwrap();
+                c.apply(d, &want).unwrap();
+            }
+            for d in &c.devices().unwrap() {
+                assert!(!d.differs(&state.desired(d).unwrap()), "{effect:?} on {}", d.name);
+            }
+        }
+        for d in &mut c.devices().unwrap() {
+            c.apply(d, &cfg.dark().desired(d).unwrap()).unwrap();
+        }
+        for d in &c.devices().unwrap() {
+            assert_eq!(Some(d.active_mode), d.custom_mode, "{}", d.name);
+            let off = |i: usize| d.kind != TYPE_MOTHERBOARD || (161..167).contains(&i);
+            assert!(d.colors.iter().enumerate().all(|(i, c)| *c == if off(i) { [0; 3] } else { [9; 3] }), "{}", d.name);
+        }
+    }
+}

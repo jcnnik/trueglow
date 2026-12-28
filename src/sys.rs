@@ -1,6 +1,12 @@
-//! Windows status queries (services, processes) and the scheduled tasks.
+//! Windows status queries (services, processes), the scheduled tasks and the Start menu shortcut.
 
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -15,7 +21,9 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenEventW, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Programs, SHGetKnownFolderPath, ShellExecuteExW, ShellLink, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 /// The scheduled tasks Trueglow can install.
@@ -268,9 +276,90 @@ pub fn remove_task(task: Task) -> Result<(), String> {
         .ok_or_else(|| "Task not removed (UAC declined?)".into())
 }
 
+/// Trueglow's shortcut in the Start menu of the current user, whether it exists or not.
+pub fn start_menu_link() -> Option<PathBuf> {
+    unsafe {
+        let mut dir = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(&FOLDERID_Programs, 0, std::ptr::null_mut(), &mut dir) >= 0;
+        let path = ok.then(|| {
+            let len = (0..).take_while(|&i| *dir.add(i) != 0).count();
+            PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(dir, len))).join("Trueglow.lnk")
+        });
+        CoTaskMemFree(dir as _);
+        path
+    }
+}
+
+/// Adds Trueglow to the Start menu or removes it. Only touches the user's own folder, so no UAC prompt.
+pub fn set_start_menu(on: bool) -> Result<(), String> {
+    let link = start_menu_link().ok_or("Start menu folder not found")?;
+    if on {
+        create_shortcut(&link, &std::env::current_exe().map_err(|e| e.to_string())?)
+    } else {
+        std::fs::remove_file(link).map_err(|e| e.to_string())
+    }
+}
+
+/// Writes a .lnk file through the shell's own COM object. windows-sys has no COM interfaces, so the methods are
+/// called by their vtable index. PowerShell could do it too, but an exe that starts it hidden looks like malware.
+fn create_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
+    const SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    type Obj = *mut c_void;
+    type Query = unsafe extern "system" fn(Obj, *const GUID, *mut Obj) -> HRESULT;
+    type Release = unsafe extern "system" fn(Obj) -> u32;
+    type SetText = unsafe extern "system" fn(Obj, *const u16) -> HRESULT;
+    type Save = unsafe extern "system" fn(Obj, *const u16, i32) -> HRESULT;
+    /// `F` must be the signature of the method at `index`.
+    unsafe fn method<F>(obj: Obj, index: usize) -> F {
+        std::mem::transmute_copy(&*(*(obj as *const *const Obj)).add(index))
+    }
+    let check = |hr: HRESULT| if hr < 0 { Err(format!("Windows error {hr:#010X}")) } else { Ok(()) };
+
+    let (link, folder, exe) = (
+        wide(&link.to_string_lossy()),
+        wide(&exe.parent().unwrap_or(exe).to_string_lossy()),
+        wide(&exe.to_string_lossy()),
+    );
+    unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let mut shell: Obj = std::ptr::null_mut();
+        let mut result = check(CoCreateInstance(&ShellLink, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &SHELL_LINK_W, &mut shell));
+        if result.is_ok() {
+            let mut file: Obj = std::ptr::null_mut();
+            result = check(method::<SetText>(shell, 20)(shell, exe.as_ptr())) // SetPath
+                .and_then(|_| check(method::<SetText>(shell, 9)(shell, folder.as_ptr()))) // SetWorkingDirectory
+                .and_then(|_| check(method::<Query>(shell, 0)(shell, &PERSIST_FILE, &mut file)));
+            if result.is_ok() {
+                result = check(method::<Save>(file, 6)(file, link.as_ptr(), 1));
+                method::<Release>(file, 2)(file);
+            }
+            method::<Release>(shell, 2)(shell);
+        }
+        if com {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_points_to_the_exe() {
+        let exe = std::env::current_exe().unwrap();
+        let link = exe.with_file_name("shortcut-test.lnk");
+        create_shortcut(&link, &exe).unwrap();
+        create_shortcut(&link, &exe).unwrap(); // replaces an old one
+        let bytes = std::fs::read(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        let target: Vec<u8> = exe.file_name().unwrap().to_string_lossy().encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        assert!(bytes.windows(target.len()).any(|w| w == target));
+        assert!(create_shortcut(&exe.with_file_name("missing-folder").join("x.lnk"), &exe).is_err());
+        assert!(start_menu_link().unwrap().parent().unwrap().is_dir());
+    }
 
     #[test]
     fn task_xml_per_task() {

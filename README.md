@@ -41,7 +41,9 @@ The program is `target\release\trueglow.exe`. Copy it to a folder of your choice
 
 Start `trueglow.exe` to open the settings window. Pick a color per device, adjust the white balance and the motherboard zones. Changes are sent to the hardware live and saved automatically.
 
-On the first start, a short walkthrough helps you calibrate white for each device. You can repeat it any time under White balance.
+On the first start, Trueglow asks whether you want a shortcut in the Start menu. You can add or remove it later at the bottom of Settings. If you move the program to another folder, turn the shortcut off and on again.
+
+After that, a short walkthrough helps you calibrate white for each device. You can repeat it any time under White balance.
 
 ### Autostart
 

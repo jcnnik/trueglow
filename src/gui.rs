@@ -156,6 +156,8 @@ struct App {
     animate: Arc<AtomicBool>,
     /// Device under the pointer on the overview; the case view highlights it.
     peek: Option<i32>,
+    /// First start: the question about the Start menu is still open.
+    ask_start_menu: bool,
 }
 
 impl App {
@@ -216,6 +218,7 @@ impl App {
             upd,
             animate,
             peek: None,
+            ask_start_menu: first_run,
             cfg,
         };
         app.connect();
@@ -397,6 +400,41 @@ impl App {
             self.save();
         }
         spawn_task_job(Task::Autostart, self.task.clone(), ctx.clone(), Some(on));
+    }
+
+    fn set_start_menu(&mut self, on: bool) {
+        self.msg = sys::set_start_menu(on).err().map(|e| format!("Start menu not changed: {e}"));
+    }
+
+    /// Asked once on the first start. A click next to the dialog does not count as an answer.
+    fn start_menu_question(&mut self, ctx: &egui::Context) {
+        let mut answer = None;
+        let frame = Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, LINE2))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(20));
+        egui::Modal::new("start-menu".into()).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Add Trueglow to the Start menu?").size(15.0).family(semi()).color(TEXT));
+            ui.label(RichText::new("You can then find it through Windows search. This can be changed later in Settings.").color(DIM));
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(Vec2::new(380.0, 32.0), Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, "Add", 90.0).clicked() {
+                    answer = Some(true);
+                }
+                if secondary_button(ui, "Not now").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(add) = answer {
+            self.ask_start_menu = false;
+            self.save(); // the config file ends the first start, so the question does not come back
+            if add {
+                self.set_start_menu(true);
+            }
+        }
     }
 
     // ---------- pages ----------
@@ -1038,6 +1076,13 @@ impl App {
                     let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                 }
             });
+            divider(ui);
+            let mut on = sys::start_menu_link().is_some_and(|l| l.exists());
+            setting_row(ui, "Start menu shortcut", "Lets you find Trueglow through Windows search.", |ui| {
+                if toggle(ui, &mut on).clicked() {
+                    self.set_start_menu(on);
+                }
+            });
         });
     }
 
@@ -1153,6 +1198,10 @@ impl App {
                 });
             },
         );
+
+        if self.ask_start_menu {
+            self.start_menu_question(ctx);
+        }
 
         // Live preview: push changes at most every 40 ms while dragging a color.
         let eff = self.effective();

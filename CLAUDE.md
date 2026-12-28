@@ -6,7 +6,7 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 
 - Build: `cargo build --release` (output `target\release\trueglow.exe`).
 - Test: `cargo test --release`. Tests cover the SDK parser and client, config and white balance, the color picker math, the effect previews, the logo and the updater. They only reach the server double in `src/sdk/mock.rs`, never the real server (exception: the ignored, read-only `dump_live_modes`).
-- Try the GUI without touching real LEDs: run `cargo test -- --ignored --nocapture serve_mock` in one terminal, then start `target\debug\trueglow.exe` with `TRUEGLOW_SDK=127.0.0.1:16742`. Only debug builds read that variable, and the exe uses the `trueglow.json` in its own folder. The autostart switch and the update button stay real.
+- Try the GUI without touching real LEDs: run `cargo test -- --ignored --nocapture serve_mock` in one terminal, then start `target\debug\trueglow.exe` with `TRUEGLOW_SDK=127.0.0.1:16742`. Only debug builds read that variable, and the exe uses the `trueglow.json` in its own folder. The autostart switch, the Start menu shortcut and the update button stay real.
 - Deploy locally: copy the exe to `Trueglow.exe` in the project root. A running exe cannot be overwritten; stop it first or rename it.
 - Release: bump `version` in `Cargo.toml`, build, then `gh release create vX.Y.Z target/release/trueglow.exe --title "Trueglow X.Y.Z" --notes "..."`. The asset must be named `trueglow.exe`; the updater ignores releases without it.
 
@@ -18,7 +18,7 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 - `src/config.rs`: `Config` (serde, `#[serde(default)]`), stored as `trueglow.json` next to the exe. `Config::desired(dev)` computes the target `Want` per device. `Effect` per device type names an OpenRGB mode (empty means static color) and a speed from 0 to 100, mapped onto the mode's own range; an effect the device does not offer falls back to the static color. `Scene` is a saved look (colors, effects, brightness). `Config::dim` applies the brightness squared, because the eye sees LED power roughly as its square root. `WhiteCal` applies the per-device white point as a per-channel gain.
 - `src/gui.rs`: eframe/egui 0.32 (glow) settings window. Pages: Overview, Device, Calibration (white balance walkthrough), Status, Settings.
 - `src/gui/rig.rs`: the case view. `Motion::of` maps OpenRGB mode names to a preview, `Light::led` gives color and brightness per LED. The glow is one additive mesh (vertex alpha 0) that sums all lights on a grid; one mesh per light showed egui's dithering as a pattern. `scene_lights` draws the small scene pictures. Previews are not in sync with the hardware. Blinking stays at 2 Hz or below.
-- `src/sys.rs`: Windows service state via the SCM, process list via Toolhelp, and the three scheduled tasks (`Task::Autostart`, `Task::LightsOff`, `Task::Locked`; `schtasks` started elevated through `ShellExecuteExW` with `runas`).
+- `src/sys.rs`: Windows service state via the SCM, process list via Toolhelp, and the three scheduled tasks (`Task::Autostart`, `Task::LightsOff`, `Task::Locked`; `schtasks` started elevated through `ShellExecuteExW` with `runas`). Also the Start menu shortcut, written through the `IShellLinkW` COM object by vtable index because windows-sys has no COM interfaces. Do not replace that with a hidden PowerShell call, which looks like malware to Defender.
 - `src/update.rs`: self-updater over GitHub releases, ported from VI Tools (github.com/jcnnik/vi-tools).
 - `src/logo.rs`: draws the logo in code (SDF with supersampling, no dependencies). `build.rs` includes it with `include!`, builds a multi-size ICO and embeds it with `embed-resource`. Because of `include!`, the file must not use `//!` inner doc comments.
 
@@ -48,6 +48,10 @@ Windows-only Rust app that sets the RGB colors of memory (DRAM), motherboard and
 - L-Connect 3 sets every OpenRGB device black (`StopAll`) at shutdown and logoff, even with its OpenRGB integration disabled. The boot run fixes it.
 - The autostart task stores the absolute exe path. After moving or renaming the folder, reinstall the task.
 - On the reference board, red and green are correct without the R/G swap, so `swap_rg` defaults to false.
+
+## First start
+
+Without `trueglow.json` (and `fixrgb.json`) the GUI opens the calibration and asks about the Start menu shortcut in a modal. Answering saves the config, which ends the first start. Closing the window without an answer brings the question back next time. Existing users are not asked; the switch is in Settings under Files.
 
 ## Migration from FixRGB
 

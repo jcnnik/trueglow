@@ -20,6 +20,28 @@ jobs:
         run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked
+      - name: Try the scheduled tasks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory C:\tg | Out-Null
+          Copy-Item target\release\trueglow.exe C:\tg\Trueglow.exe
+          '{"guard_secs":5,"ram_color":[0,80,255]}' | Set-Content C:\tg\trueglow.json -Encoding ascii
+          $env:TASK_EXE = 'C:\tg\Trueglow.exe'
+          cargo test --release --locked -- --ignored write_task_files
+          $env:TRUEGLOW_MOCK = '127.0.0.1:6742'
+          Start-Process cargo -ArgumentList 'test --release --locked -- --ignored --nocapture serve_mock' -RedirectStandardOutput C:\tg\mock.txt -RedirectStandardError C:\tg\mockerr.txt
+          Start-Sleep 10
+          & {
+            foreach ($t in 'Trueglow','TrueglowOff','TrueglowLocked') { schtasks /Create /F /TN $t /XML "target\$t.xml" }
+            icacls C:\tg
+            '== autostart'; schtasks /Run /TN Trueglow; Start-Sleep 25; Get-Content C:\tg\trueglow.log
+            '== shutdown announced'; shutdown /r /t 900; Start-Sleep 6; shutdown /a; Get-Content C:\tg\trueglow-off.log; Get-Content C:\tg\mock.txt -Tail 4
+            Start-Sleep 125; '== after 2 minutes'; Get-Content C:\tg\trueglow-off.log; Get-Content C:\tg\mock.txt -Tail 4
+            '== locked'; query user; schtasks /Run /TN TrueglowLocked; Start-Sleep 8; Get-Content C:\tg\trueglow-locked.log
+            foreach ($t in 'Trueglow','TrueglowOff','TrueglowLocked') { Get-ScheduledTaskInfo -TaskName $t | Select-Object TaskName, LastTaskResult; (Get-ScheduledTask $t).Principal | Select-Object UserId, RunLevel }
+          } *>&1 | Out-String -Width 200 | Tee-Object tasks.txt
+          exit 0
       - name: Scan with Microsoft Defender
         shell: pwsh
         run: |
@@ -36,3 +58,4 @@ jobs:
           path: |
             target/release/trueglow.exe
             scan.txt
+            tasks.txt

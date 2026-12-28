@@ -45,9 +45,11 @@ On the first start, a short walkthrough helps you calibrate white for each devic
 
 ### Autostart
 
-Open Settings and turn on Autostart. After a UAC prompt, Trueglow registers a scheduled task that runs `trueglow.exe --apply` as SYSTEM with high priority. This mode has no window. It waits for the OpenRGB server, applies your colors or effects and then watches for about 90 seconds, in case another program resets them during startup. After that it exits, so nothing of Trueglow keeps running in the background.
+Open Settings and turn on Autostart. After a UAC prompt, Trueglow registers a scheduled task that runs `trueglow.exe --apply` with high priority as LOCAL SERVICE, a Windows account with few rights. This mode has no window. It waits for the OpenRGB server, applies your colors or effects and then watches for about 90 seconds, in case another program resets them during startup. After that it exits, so nothing of Trueglow keeps running in the background.
 
 Each autostart run writes `trueglow.log` next to the exe.
+
+Versions before 1.2 ran this task as SYSTEM. After updating, turn Autostart off and on again once, so that it gets the lower rights.
 
 ### Scenes
 
